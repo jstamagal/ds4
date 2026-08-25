@@ -71,13 +71,24 @@ ROCM_HOST_CFLAGS ?= -fPIC
 ROCM_CFLAGS ?= -O3 -ffast-math -g -fno-finite-math-only -pthread -D__HIP_PLATFORM_AMD__ -Wno-unused-command-line-argument
 ROCM_COMPILE_FLAGS := $(ROCM_CFLAGS) $(ROCM_TARGET_FLAGS)
 ROCM_LDLIBS ?= -lm -pthread -lhipblas $(if $(filter 1,$(ROCM_HAVE_HIPBLASLT)),-lhipblaslt,)
-ROCM_CONFIG_STAMP := .rocm-config
+ROCM_CONFIG_STAMP ?= .rocm-config
+ROCM_BUILD_LOCK ?= .rocm-build.lock
+ROCM_CONFIG_INVALIDATE ?= \
+	ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o \
+	tests/test_mxfp4_rocm.o tests/bench_mxfp4_rocm.o \
+	tests/test_rocm_device_selection.o tests/test_rocm_xdev.o \
+	tests/test_rocm_tp_kernels.o tests/test_rocm_cpu_moe_offload.o \
+	tests/test_mxfp4_rocm tests/bench_mxfp4_rocm \
+	tests/test_rocm_device_selection tests/test_rocm_xdev \
+	tests/test_rocm_tp_kernels tests/test_rocm_cpu_moe_offload \
+	ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_test ds4_agent_test \
+	gguf-tools/quality-testing/score_official
 DS4_LINK ?= $(NVCC) $(NVCCFLAGS)
 DS4_LINK_LIBS ?= $(CUDA_LDLIBS)
 METAL_LDLIBS := $(LDLIBS)
 endif
 
-.PHONY: all help clean test check-rocm-arch test-rocm test-rdna2 test-rocm-device-selection test-rocm-xdev test-rocm-tp-kernels test-rocm-cpu-moe-offload test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression rdna2 strix-halo rocm
+.PHONY: all help clean test check-rocm-arch test-rocm test-rdna2 test-rocm-build-race test-rocm-device-selection test-rocm-xdev test-rocm-tp-kernels test-rocm-cpu-moe-offload test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression rdna2 strix-halo rocm
 
 ifeq ($(UNAME_S),Darwin)
 .PHONY: metal-decode-schedule-bench metal-prefill-variant-bench check-mxfp4-half-lut
@@ -178,6 +189,7 @@ help:
 	@echo "  make test-rocm-cpu-moe-offload  Verify dual-device RAM/SSD expert caching"
 	@echo "  make test-rocm           Core regression suite on ROCm-only hosts"
 	@echo "  make test-rdna2          Exact two-card gfx1030 suite (requires HIP_VISIBLE_DEVICES=0,1)"
+	@echo "  make test-rocm-build-race  Verify cross-architecture ROCm build serialization"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test                Build and run tests"
 	@echo "  make dspark-verify-depth Run DSpark speculative verification smoke if support GGUF is present"
@@ -209,6 +221,7 @@ check-rocm-arch:
 		exit 2; \
 	fi
 
+ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
 rocm: check-rocm-arch
 	$(MAKE) -B ds4 ds4-server ds4-bench ds4-eval ds4-agent \
 		CORE_OBJS="ds4.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o" \
@@ -245,9 +258,16 @@ test-rocm: check-rocm-arch
 	./tests/test_sampling
 
 test-rdna2:
+	@if [ -n "$${ROCR_VISIBLE_DEVICES:-}" ] || \
+	   [ -n "$${CUDA_VISIBLE_DEVICES:-}" ] || \
+	   [ -n "$${GPU_DEVICE_ORDINAL:-}" ]; then \
+		echo "error: test-rdna2 rejects conflicting ROCm/CUDA device selectors" >&2; \
+		echo "       run: env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL HIP_VISIBLE_DEVICES=0,1 make test-rdna2 ROCM_ARCH=gfx1030" >&2; \
+		exit 2; \
+	fi
 	@if [ "$${HIP_VISIBLE_DEVICES:-}" != "0,1" ]; then \
 		echo "error: test-rdna2 is the exact two-card release suite" >&2; \
-		echo "       run: HIP_VISIBLE_DEVICES=0,1 make test-rdna2 ROCM_ARCH=gfx1030" >&2; \
+		echo "       run: env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL HIP_VISIBLE_DEVICES=0,1 make test-rdna2 ROCM_ARCH=gfx1030" >&2; \
 		exit 2; \
 	fi
 	@echo "test-rdna2: requiring exactly HIP-visible gfx1030 devices 0 and 1"
@@ -258,27 +278,88 @@ test-rdna2:
 	DS4_TEST_REQUIRE_EXACT_TWO=1 $(MAKE) test-rocm-tp-kernels ROCM_ARCH=gfx1030
 	DS4_TEST_REQUIRE_EXACT_TWO=1 $(MAKE) test-rocm-cpu-moe-offload ROCM_ARCH=gfx1030
 	$(MAKE) test-rocm ROCM_ARCH=gfx1030
+else
+rocm rdna2 strix-halo test-rocm test-rdna2:
+	+@set -eu; \
+		exec 9>"$(ROCM_BUILD_LOCK)"; \
+		flock 9; \
+		$(MAKE) --no-print-directory DS4_ROCM_BUILD_LOCKED=1 "$@"
+endif
 
 ds4: ds4_cli.o ds4_help.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
+ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(DS4_LINK) -o "$$tmp" $^ $(DS4_LINK_LIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
+else
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
 
 ds4-server: ds4_server.o ds4_help.o ds4_kvstore.o rax.o ds4_gpu_args.o $(CORE_OBJS)
+ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(DS4_LINK) -o "$$tmp" $^ $(DS4_LINK_LIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
+else
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
 
 ds4-bench: ds4_bench.o ds4_help.o ds4_gpu_args.o $(CORE_OBJS)
+ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(DS4_LINK) -o "$$tmp" $^ $(DS4_LINK_LIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
+else
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
 
 ds4-eval: ds4_eval.o ds4_help.o $(CORE_OBJS)
+ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(DS4_LINK) -o "$$tmp" $^ $(DS4_LINK_LIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
+else
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
 
 ds4-agent: ds4_agent.o ds4_help.o ds4_web.o ds4_kvstore.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
+ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(DS4_LINK) -o "$$tmp" $^ $(DS4_LINK_LIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
+else
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
 
 gguf-tools/quality-testing/score_official.o: gguf-tools/quality-testing/score_official.c ds4.h
 	$(CC) $(filter-out -ffast-math,$(QUALITY_CFLAGS)) $(ROCM_HOST_CFLAGS) -I. -c -o $@ $<
 
 gguf-tools/quality-testing/score_official: gguf-tools/quality-testing/score_official.o $(CORE_OBJS) rax.o ds4_gpu_args.o
+ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(DS4_LINK) -o "$$tmp" $^ $(DS4_LINK_LIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
+else
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
+endif
 
 cpu: ds4_cli_cpu.o ds4_server_cpu.o ds4_bench_cpu.o ds4_eval_cpu.o ds4_agent_cpu.o ds4_help.o ds4_web.o ds4_kvstore.o linenoise.o rax.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS)
 	$(CC) $(CFLAGS) -o ds4 ds4_cli_cpu.o ds4_help.o linenoise.o ds4_gpu_args_cpu.o $(CPU_CORE_OBJS) $(LDLIBS)
@@ -415,12 +496,16 @@ cuda/mmq/ds4_repack.o: cuda/mmq/ds4_repack.cu cuda/mmq/ds4_repack.h
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -c -o $@ $<
 
 ifneq ($(UNAME_S),Darwin)
-.PHONY: FORCE_ROCM_CONFIG
+ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+.PHONY: FORCE_ROCM_CONFIG _rocm-build-lock-probe
 FORCE_ROCM_CONFIG:
 
+# The manifest is the configuration identity.  It is always compared by
+# content, even when both it and the outputs have misleading/future mtimes.
+# The outer submake holds ROCM_BUILD_LOCK throughout this validation and every
+# dependent compile/link, so invalidation cannot race another architecture.
 $(ROCM_CONFIG_STAMP): FORCE_ROCM_CONFIG | check-rocm-arch
 	@set -eu; \
-		exec 9<.; flock 9; \
 		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
 		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
 		printf '%s\n' \
@@ -430,32 +515,23 @@ $(ROCM_CONFIG_STAMP): FORCE_ROCM_CONFIG | check-rocm-arch
 			'ROCM_IS_GFX1030=$(ROCM_IS_GFX1030)' \
 			'ROCM_HAVE_WMMA=$(ROCM_HAVE_WMMA)' \
 			'ROCM_HAVE_HIPBLASLT=$(ROCM_HAVE_HIPBLASLT)' \
+			'ROCM_CFLAGS=$(ROCM_CFLAGS)' \
+			'ROCM_TARGET_FLAGS=$(ROCM_TARGET_FLAGS)' \
 			'ROCM_COMPILE_FLAGS=$(ROCM_COMPILE_FLAGS)' \
 			'ROCM_LDLIBS=$(ROCM_LDLIBS)' > "$$tmp"; \
 		if [ -r '$@' ] && cmp -s "$$tmp" '$@'; then \
 			rm -f -- "$$tmp"; \
 		else \
+			for output in $(ROCM_CONFIG_INVALIDATE); do \
+				rm -f -- "$$output"; \
+			done; \
 			mv -f -- "$$tmp" '$@'; \
 		fi; \
 		tmp=
-endif
 
 ds4_rocm.o: ds4_rocm.cu ds4_rocm.h ds4_gpu.h ds4_gpu_mgpu.h \
 	ds4_iq2_tables_cuda.inc $(ROCM_SRCS) $(ROCM_CONFIG_STAMP)
 	@set -eu; \
-		exec 9<.; flock 9; \
-		stale=0; \
-		if [ ! -r '$@' ]; then \
-			stale=1; \
-		else \
-			for dep in $^; do \
-				if [ "$$dep" -nt '$@' ]; then stale=1; break; fi; \
-			done; \
-		fi; \
-		if [ "$$stale" -eq 0 ]; then \
-			echo "$@ is already current after waiting for the ROCm build lock"; \
-			exit 0; \
-		fi; \
 		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
 		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
 		echo "  HIPCC    $@ ($(ROCM_ARCH_BASE))"; \
@@ -463,62 +539,201 @@ ds4_rocm.o: ds4_rocm.cu ds4_rocm.h ds4_gpu.h ds4_gpu_mgpu.h \
 		mv -f -- "$$tmp" '$@'; \
 		tmp=
 
-tests/test_mxfp4_rocm.o: tests/test_mxfp4_rocm.c ds4_gpu.h
-	$(CC) $(filter-out -ffast-math,$(CFLAGS)) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD -I. -c -o $@ $<
+tests/test_mxfp4_rocm.o: tests/test_mxfp4_rocm.c ds4_gpu.h $(ROCM_CONFIG_STAMP)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(CC) $(filter-out -ffast-math,$(CFLAGS)) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD -I. -c -o "$$tmp" $<; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 tests/test_mxfp4_rocm: tests/test_mxfp4_rocm.o ds4_rocm.o ds4_rocm_compat.o
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -o "$$tmp" $^ $(ROCM_LDLIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
-tests/bench_mxfp4_rocm.o: tests/bench_mxfp4_rocm.c ds4_gpu.h
-	$(CC) $(filter-out -ffast-math,$(CFLAGS)) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD -I. -c -o $@ $<
+tests/bench_mxfp4_rocm.o: tests/bench_mxfp4_rocm.c ds4_gpu.h $(ROCM_CONFIG_STAMP)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(CC) $(filter-out -ffast-math,$(CFLAGS)) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD -I. -c -o "$$tmp" $<; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 tests/bench_mxfp4_rocm: tests/bench_mxfp4_rocm.o ds4_rocm.o ds4_rocm_compat.o
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -o "$$tmp" $^ $(ROCM_LDLIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 test-mxfp4-rocm: tests/test_mxfp4_rocm
 	./tests/test_mxfp4_rocm
 
 tests/test_rocm_device_selection.o: tests/test_rocm_device_selection.c ds4_gpu.h ds4_gpu_mgpu.h $(ROCM_CONFIG_STAMP)
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o $@ $<
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o "$$tmp" $<; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 tests/test_rocm_device_selection: tests/test_rocm_device_selection.o ds4_rocm.o ds4_rocm_compat.o
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -o "$$tmp" $^ $(ROCM_LDLIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 test-rocm-device-selection: tests/test_rocm_device_selection
 	./tests/test_rocm_device_selection $${DS4_TEST_ROCM_DEVICE:-0}
 
 tests/test_rocm_xdev.o: tests/test_rocm_xdev.c ds4_gpu.h ds4_gpu_mgpu.h ds4_gpu_args.h $(ROCM_CONFIG_STAMP)
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o $@ $<
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o "$$tmp" $<; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 tests/test_rocm_xdev: tests/test_rocm_xdev.o ds4_rocm.o ds4_rocm_compat.o
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -o "$$tmp" $^ $(ROCM_LDLIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 test-rocm-xdev: tests/test_rocm_xdev
 	./tests/test_rocm_xdev
 
 tests/test_rocm_tp_kernels.o: tests/test_rocm_tp_kernels.c ds4_gpu.h ds4_gpu_mgpu.h $(ROCM_CONFIG_STAMP)
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o $@ $<
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o "$$tmp" $<; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 tests/test_rocm_tp_kernels: tests/test_rocm_tp_kernels.o ds4_rocm.o ds4_rocm_compat.o
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -o "$$tmp" $^ $(ROCM_LDLIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 test-rocm-tp-kernels: tests/test_rocm_tp_kernels
 	./tests/test_rocm_tp_kernels
 
 tests/test_rocm_cpu_moe_offload.o: tests/test_rocm_cpu_moe_offload.c ds4_gpu.h ds4_gpu_mgpu.h $(ROCM_CONFIG_STAMP)
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o $@ $<
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o "$$tmp" $<; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 tests/test_rocm_cpu_moe_offload: tests/test_rocm_cpu_moe_offload.o ds4_rocm.o ds4_rocm_compat.o
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -o "$$tmp" $^ $(ROCM_LDLIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 test-rocm-cpu-moe-offload: tests/test_rocm_cpu_moe_offload
 	./tests/test_rocm_cpu_moe_offload
 
 ds4_rocm_compat.o: ds4_rocm_compat.cu ds4_rocm.h ds4_gpu.h ds4_gpu_mgpu.h ds4_gpu_args.h $(ROCM_CONFIG_STAMP)
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -c -o $@ ds4_rocm_compat.cu
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -c -o "$$tmp" ds4_rocm_compat.cu; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 ds4_rocm_unavailable.o: ds4_rocm_unavailable.cu ds4_rocm.h $(ROCM_CONFIG_STAMP)
-	$(HIPCC) $(ROCM_COMPILE_FLAGS) -c -o $@ ds4_rocm_unavailable.cu
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -c -o "$$tmp" ds4_rocm_unavailable.cu; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
+
+_rocm-build-lock-probe: $(ROCM_CONFIG_STAMP)
+	@set -eu; \
+		test -n "$(ROCM_LOCK_PROBE_LOG)"; \
+		printf 'BEGIN %s\n' '$(ROCM_ARCH_BASE)' >> "$(ROCM_LOCK_PROBE_LOG)"; \
+		sleep 0.15; \
+		grep -Fqx 'ROCM_ARCH=$(ROCM_ARCH)' '$(ROCM_CONFIG_STAMP)'; \
+		printf 'END %s\n' '$(ROCM_ARCH_BASE)' >> "$(ROCM_LOCK_PROBE_LOG)"
+else
+ROCM_LOCKED_DIRECT_TARGETS := \
+	$(ROCM_CONFIG_STAMP) ds4_rocm.o ds4_rocm_compat.o \
+	ds4_rocm_unavailable.o tests/test_mxfp4_rocm.o \
+	tests/bench_mxfp4_rocm.o tests/test_rocm_device_selection.o \
+	tests/test_rocm_xdev.o tests/test_rocm_tp_kernels.o \
+	tests/test_rocm_cpu_moe_offload.o tests/test_mxfp4_rocm \
+	tests/bench_mxfp4_rocm tests/test_rocm_device_selection \
+	tests/test_rocm_xdev tests/test_rocm_tp_kernels \
+	tests/test_rocm_cpu_moe_offload test-mxfp4-rocm \
+	test-rocm-device-selection test-rocm-xdev test-rocm-tp-kernels \
+	test-rocm-cpu-moe-offload _rocm-build-lock-probe
+.PHONY: $(ROCM_LOCKED_DIRECT_TARGETS)
+$(ROCM_LOCKED_DIRECT_TARGETS):
+	+@set -eu; \
+		exec 9>"$(ROCM_BUILD_LOCK)"; \
+		flock 9; \
+		$(MAKE) --no-print-directory DS4_ROCM_BUILD_LOCKED=1 "$@"
+endif
+endif
+
+ifneq ($(UNAME_S),Darwin)
+# Cheap/no-model proof of both guarantees behind the ROCm wrapper: different
+# architectures cannot overlap inside the critical section, and manifest
+# mismatch invalidates an output even when mtimes incorrectly say it is newer.
+test-rocm-build-race:
+	@set -eu; \
+		tmp=$$(mktemp -d '.rocm-race-test.XXXXXX'); \
+		trap 'rm -rf -- "$$tmp"' EXIT HUP INT TERM; \
+		log="$$tmp/order.log"; \
+		stamp="$$tmp/config"; \
+		stale="$$tmp/future-stale"; \
+		printf '%s\n' 'ROCM_ARCH=deliberately-wrong' > "$$stamp"; \
+		: > "$$stale"; \
+		touch -d '@2147483640' "$$stale"; \
+		$(MAKE) --no-print-directory _rocm-build-lock-probe \
+			ROCM_ARCH=gfx1030 \
+			ROCM_BUILD_LOCK="$$tmp/build.lock" \
+			ROCM_CONFIG_STAMP="$$stamp" \
+			ROCM_CONFIG_INVALIDATE="$$stale" \
+			ROCM_LOCK_PROBE_LOG="$$log" & p0=$$!; \
+		$(MAKE) --no-print-directory _rocm-build-lock-probe \
+			ROCM_ARCH=gfx1151 \
+			ROCM_BUILD_LOCK="$$tmp/build.lock" \
+			ROCM_CONFIG_STAMP="$$stamp" \
+			ROCM_CONFIG_INVALIDATE="$$stale" \
+			ROCM_LOCK_PROBE_LOG="$$log" & p1=$$!; \
+		wait "$$p0"; \
+		wait "$$p1"; \
+		set -- $$(cat "$$log"); \
+		test "$$#" -eq 8; \
+		test "$$1" = BEGIN && test "$$3" = END && \
+			test "$$2" = "$$4"; \
+		test "$$5" = BEGIN && test "$$7" = END && \
+			test "$$6" = "$$8" && test "$$2" != "$$6"; \
+		test ! -e "$$stale"; \
+		grep -Fqx "ROCM_ARCH=$$6" "$$stamp"; \
+		cat "$$log"; \
+		printf 'manifest identity: ROCM_ARCH=%s\n' "$$6"; \
+		echo 'ROCm build race regression: PASS'
+endif
 
 tests/cuda_long_context_smoke: tests/cuda_long_context_smoke.o ds4_cuda.o $(MMQ_OBJS)
 	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
@@ -616,6 +831,13 @@ endif
 ds4_test: ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS)
 ifeq ($(UNAME_S),Darwin)
 	$(CC) $(CFLAGS) -o $@ ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS) $(METAL_LDLIBS)
+else ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(DS4_LINK) -o "$$tmp" ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS) $(DS4_LINK_LIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 else
 	$(DS4_LINK) -o $@ ds4_test.o ds4_help.o ds4_kvstore.o rax.o $(CORE_OBJS) $(DS4_LINK_LIBS)
 endif
@@ -623,6 +845,13 @@ endif
 ds4_agent_test: ds4_agent_test.o ds4_help.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS)
 ifeq ($(UNAME_S),Darwin)
 	$(CC) $(CFLAGS) -o $@ ds4_agent_test.o ds4_help.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS) $(METAL_LDLIBS)
+else ifeq ($(DS4_ROCM_BUILD_LOCKED),1)
+	@set -eu; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		$(DS4_LINK) -o "$$tmp" ds4_agent_test.o ds4_help.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS) $(DS4_LINK_LIBS); \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 else
 	$(DS4_LINK) -o $@ ds4_agent_test.o ds4_help.o ds4_web.o ds4_kvstore.o linenoise.o $(CORE_OBJS) $(DS4_LINK_LIBS)
 endif
@@ -673,4 +902,5 @@ mxfp4-dot-test: tests/test_mxfp4_dot.c
 	./tests/test_mxfp4_dot
 
 clean:
-	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/bench_mxfp4_rocm tests/test_rocm_device_selection tests/test_rocm_xdev tests/test_rocm_tp_kernels tests/test_rocm_cpu_moe_offload tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o .rocm-config .rocm-config.tmp .rocm-config.tmp.* ds4_rocm.o.tmp.* *.hipv4-* *.hipfb-* *.host-*
+	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/bench_mxfp4_rocm tests/test_rocm_device_selection tests/test_rocm_xdev tests/test_rocm_tp_kernels tests/test_rocm_cpu_moe_offload tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o .rocm-config .rocm-config.tmp .rocm-config.tmp.* ds4*.tmp.* tests/*.tmp.* gguf-tools/quality-testing/score_official.tmp.* *.hipv4-* *.hipfb-* *.host-*
+	rm -rf .rocm-race-test.*

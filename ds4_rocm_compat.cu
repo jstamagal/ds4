@@ -82,6 +82,30 @@ static int rocm_set_physical(int physical_device) {
     return rocm_hip_ok(hipSetDevice(physical_device), "set device");
 }
 
+struct rocm_physical_device_guard {
+    int previous;
+};
+
+static int rocm_physical_device_guard_begin(
+        rocm_physical_device_guard *guard, const char *what) {
+    guard->previous = -1;
+    return rocm_hip_ok(hipGetDevice(&guard->previous), what);
+}
+
+static int rocm_physical_device_guard_restore(
+        rocm_physical_device_guard *guard, const char *what) {
+    const int previous = guard->previous;
+    guard->previous = -1;
+    return previous >= 0 && rocm_hip_ok(hipSetDevice(previous), what);
+}
+
+static int rocm_physical_device_guard_finish(
+        rocm_physical_device_guard *guard, int operation_ok,
+        const char *what) {
+    const int restore_ok = rocm_physical_device_guard_restore(guard, what);
+    return operation_ok && restore_ok;
+}
+
 static int rocm_arch_matches(const char *runtime_arch) {
     const char *compiled = DS4_ROCM_ARCH_NAME;
     if (!runtime_arch || strncmp(compiled, "gfx", 3) != 0) return 0;
@@ -621,19 +645,60 @@ extern "C" int ds4_gpu_set_current_device_fenced(int tier) {
     return 0;
 }
 
+static void rocm_discard_unpublished_tensor_allocation(
+        void *ptr, uint64_t bytes, int tier, int physical_device,
+        int previous_physical_device) {
+    if (ptr &&
+        (!rocm_set_physical(physical_device) ||
+         !rocm_hip_ok(hipFree(ptr),
+                      "rollback tensor allocation after device restore"))) {
+        if (bytes > (uint64_t)SIZE_MAX ||
+            (size_t)bytes > SIZE_MAX - g_gpu[tier].used_bytes) {
+            fprintf(stderr,
+                    "ds4: FATAL: ROCm rollback tensor accounting overflow\n");
+            abort();
+        }
+        g_gpu[tier].used_bytes += (size_t)bytes;
+        if (!ds4_rocm_defer_tensor_owner(
+                    ptr, bytes, tier, physical_device)) {
+            fprintf(stderr,
+                    "ds4: FATAL: ROCm rollback tensor owner could not be "
+                    "deferred\n");
+            abort();
+        }
+    }
+    if (previous_physical_device >= 0) {
+        (void)rocm_hip_ok(
+                hipSetDevice(previous_physical_device),
+                "retry device restore after tensor allocation rollback");
+    }
+}
+
 extern "C" int ds4_gpu_tensor_alloc_on(ds4_gpu_tensor *t, int tier,
                                          uint64_t bytes) {
     if (!t) return 1;
     if (!rocm_tier_valid(tier) || bytes > (uint64_t)SIZE_MAX) return 2;
     if (bytes == 0) bytes = 1;
-    int previous = -1;
-    (void)hipGetDevice(&previous);
-    if (!rocm_set_physical(g_gpu[tier].device_id) ||
-        !rocm_hip_ok(hipMalloc(&t->ptr, (size_t)bytes), "tensor alloc")) {
-        if (previous >= 0) (void)hipSetDevice(previous);
+    rocm_physical_device_guard guard;
+    if (!rocm_physical_device_guard_begin(
+                &guard, "get active device before tensor allocation")) {
         return 3;
     }
-    if (previous >= 0) (void)hipSetDevice(previous);
+    void *ptr = NULL;
+    if (!rocm_set_physical(g_gpu[tier].device_id) ||
+        !rocm_hip_ok(hipMalloc(&ptr, (size_t)bytes), "tensor alloc")) {
+        (void)rocm_physical_device_guard_restore(
+                &guard, "restore device after failed tensor allocation");
+        return 3;
+    }
+    const int previous = guard.previous;
+    if (!rocm_physical_device_guard_restore(
+                &guard, "restore device after tensor allocation")) {
+        rocm_discard_unpublished_tensor_allocation(
+                ptr, bytes, tier, g_gpu[tier].device_id, previous);
+        return 3;
+    }
+    t->ptr = ptr;
     t->bytes = bytes;
     t->owner = 1;
     t->device_id = tier;
@@ -659,16 +724,31 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed_on(int tier,
     if (bytes == 0) bytes = 1;
     ds4_gpu_tensor *t = (ds4_gpu_tensor *)calloc(1, sizeof(*t));
     if (!t) return NULL;
-    int previous = -1;
-    (void)hipGetDevice(&previous);
-    if (!rocm_set_physical(g_gpu[tier].device_id) ||
-        !rocm_hip_ok(hipMallocManaged(&t->ptr, (size_t)bytes),
-                     "managed tensor alloc")) {
-        if (previous >= 0) (void)hipSetDevice(previous);
+    rocm_physical_device_guard guard;
+    if (!rocm_physical_device_guard_begin(
+                &guard, "get active device before managed tensor allocation")) {
         free(t);
         return NULL;
     }
-    if (previous >= 0) (void)hipSetDevice(previous);
+    void *ptr = NULL;
+    if (!rocm_set_physical(g_gpu[tier].device_id) ||
+        !rocm_hip_ok(hipMallocManaged(&ptr, (size_t)bytes),
+                     "managed tensor alloc")) {
+        (void)rocm_physical_device_guard_restore(
+                &guard,
+                "restore device after failed managed tensor allocation");
+        free(t);
+        return NULL;
+    }
+    const int previous = guard.previous;
+    if (!rocm_physical_device_guard_restore(
+                &guard, "restore device after managed tensor allocation")) {
+        rocm_discard_unpublished_tensor_allocation(
+                ptr, bytes, tier, g_gpu[tier].device_id, previous);
+        free(t);
+        return NULL;
+    }
+    t->ptr = ptr;
     t->bytes = bytes;
     t->owner = 1;
     t->device_id = tier;
@@ -840,10 +920,10 @@ static int rocm_xdev_ensure_bounce(int src_tier, int dst_tier,
     return 1;
 }
 
-static int rocm_xdev_copy_impl(ds4_gpu_tensor *dst,
-                               const ds4_gpu_tensor *src,
-                               uint64_t bytes,
-                               int order_destination) {
+static int rocm_xdev_copy_unscoped(ds4_gpu_tensor *dst,
+                                   const ds4_gpu_tensor *src,
+                                   uint64_t bytes,
+                                   int order_destination) {
     if (!dst || !src || bytes > dst->bytes || bytes > src->bytes ||
         bytes > (uint64_t)SIZE_MAX) return 0;
     if (bytes == 0) return 1;
@@ -903,6 +983,21 @@ static int rocm_xdev_copy_impl(ds4_gpu_tensor *dst,
     return rocm_xdev_publish(src_tier, dst_tier);
 }
 
+static int rocm_xdev_copy_impl(ds4_gpu_tensor *dst,
+                               const ds4_gpu_tensor *src,
+                               uint64_t bytes,
+                               int order_destination) {
+    rocm_physical_device_guard guard;
+    if (!rocm_physical_device_guard_begin(
+                &guard, "get active device before xdev copy")) {
+        return 0;
+    }
+    const int ok = rocm_xdev_copy_unscoped(
+            dst, src, bytes, order_destination);
+    return rocm_physical_device_guard_finish(
+            &guard, ok, "restore device after xdev copy");
+}
+
 extern "C" int ds4_gpu_tensor_copy_xdev(ds4_gpu_tensor *dst,
                                          const ds4_gpu_tensor *src,
                                          uint64_t bytes) {
@@ -921,7 +1016,7 @@ extern "C" int ds4_gpu_tensor_copy_xdev_ordered(ds4_gpu_tensor *dst,
     return rocm_xdev_copy_impl(dst, src, bytes, 1);
 }
 
-static int rocm_xdev_copy3_impl(
+static int rocm_xdev_copy3_unscoped(
         ds4_gpu_tensor *dst0, const ds4_gpu_tensor *src0, uint64_t bytes0,
         ds4_gpu_tensor *dst1, const ds4_gpu_tensor *src1, uint64_t bytes1,
         ds4_gpu_tensor *dst2, const ds4_gpu_tensor *src2, uint64_t bytes2,
@@ -987,6 +1082,23 @@ static int rocm_xdev_copy3_impl(
     return rocm_xdev_publish(src_tier, dst_tier);
 }
 
+static int rocm_xdev_copy3_impl(
+        ds4_gpu_tensor *dst0, const ds4_gpu_tensor *src0, uint64_t bytes0,
+        ds4_gpu_tensor *dst1, const ds4_gpu_tensor *src1, uint64_t bytes1,
+        ds4_gpu_tensor *dst2, const ds4_gpu_tensor *src2, uint64_t bytes2,
+        int order_destination) {
+    rocm_physical_device_guard guard;
+    if (!rocm_physical_device_guard_begin(
+                &guard, "get active device before grouped xdev copy")) {
+        return 0;
+    }
+    const int ok = rocm_xdev_copy3_unscoped(
+            dst0, src0, bytes0, dst1, src1, bytes1,
+            dst2, src2, bytes2, order_destination);
+    return rocm_physical_device_guard_finish(
+            &guard, ok, "restore device after grouped xdev copy");
+}
+
 extern "C" int ds4_gpu_tensor_copy_xdev3(
         ds4_gpu_tensor *dst0, const ds4_gpu_tensor *src0, uint64_t bytes0,
         ds4_gpu_tensor *dst1, const ds4_gpu_tensor *src1, uint64_t bytes1,
@@ -1003,13 +1115,24 @@ extern "C" int ds4_gpu_tensor_copy_xdev3_default_dst(
                                 dst2, src2, bytes2, 1);
 }
 
-extern "C" int ds4_gpu_tensor_wait_xdev(const ds4_gpu_tensor *src,
-                                         int dst_tier) {
+static int rocm_xdev_wait_unscoped(const ds4_gpu_tensor *src, int dst_tier) {
     if (!src || !rocm_tier_valid(dst_tier)) return 0;
     const int src_tier = rocm_tensor_tier(src);
     if (!rocm_tier_valid(src_tier) || src_tier == dst_tier) return 1;
     if (!rocm_xdev_bridge_producer(src_tier)) return 0;
     return rocm_xdev_publish(src_tier, dst_tier);
+}
+
+extern "C" int ds4_gpu_tensor_wait_xdev(const ds4_gpu_tensor *src,
+                                         int dst_tier) {
+    rocm_physical_device_guard guard;
+    if (!rocm_physical_device_guard_begin(
+                &guard, "get active device before xdev wait")) {
+        return 0;
+    }
+    const int ok = rocm_xdev_wait_unscoped(src, dst_tier);
+    return rocm_physical_device_guard_finish(
+            &guard, ok, "restore device after xdev wait");
 }
 
 extern "C" int ds4_gpu_tensor_wait_xdev_default(const ds4_gpu_tensor *src,
@@ -1021,15 +1144,17 @@ extern "C" uint64_t ds4_gpu_tier_free_vram(int tier) {
     size_t free_bytes = 0;
     size_t total_bytes = 0;
     if (!rocm_tier_valid(tier)) return 0;
-    int previous = -1;
-    (void)hipGetDevice(&previous);
-    if (!rocm_set_physical(g_gpu[tier].device_id) ||
-        hipMemGetInfo(&free_bytes, &total_bytes) != hipSuccess) {
-        if (previous >= 0) (void)hipSetDevice(previous);
+    rocm_physical_device_guard guard;
+    if (!rocm_physical_device_guard_begin(
+                &guard, "get active device before free-VRAM query")) {
         return 0;
     }
-    if (previous >= 0) (void)hipSetDevice(previous);
-    return (uint64_t)free_bytes;
+    const int query_ok = rocm_set_physical(g_gpu[tier].device_id) &&
+        rocm_hip_ok(hipMemGetInfo(&free_bytes, &total_bytes),
+                    "query free VRAM");
+    return rocm_physical_device_guard_finish(
+            &guard, query_ok, "restore device after free-VRAM query")
+        ? (uint64_t)free_bytes : 0;
 }
 
 extern "C" int ds4_gpu_args_probe_auto_cuda(
@@ -1317,14 +1442,14 @@ static void rocm_cache_rollback_unpublished_slab(int allocation_device,
             allocation_device);
 }
 
-static int rocm_cache_install(int allocation_device,
-                              int entry_device,
-                              const char *host_base,
-                              uint64_t host_size,
-                              uint64_t key_bias,
-                              const ds4_tensor_range *ranges,
-                              int n_ranges,
-                              int filter_target) {
+static int rocm_cache_install_unscoped(int allocation_device,
+                                       int entry_device,
+                                       const char *host_base,
+                                       uint64_t host_size,
+                                       uint64_t key_bias,
+                                       const ds4_tensor_range *ranges,
+                                       int n_ranges,
+                                       int filter_target) {
     if (!host_base || host_size == 0) return 3;
     const int allocation_tier = rocm_physical_to_tier(allocation_device);
     const int entry_tier = rocm_physical_to_tier(entry_device);
@@ -1371,8 +1496,6 @@ static int rocm_cache_install(int allocation_device,
             selected_count, sizeof(*pending));
     if (!pending) return 6;
 
-    int previous = -1;
-    (void)hipGetDevice(&previous);
     if (!rocm_set_physical(allocation_device)) {
         free(pending);
         return 4;
@@ -1380,7 +1503,6 @@ static int rocm_cache_install(int allocation_device,
     void *slab = NULL;
     if (!rocm_hip_ok(hipMalloc(&slab, (size_t)want),
                      "selective cache allocation")) {
-        if (previous >= 0) (void)hipSetDevice(previous);
         free(pending);
         return 5;
     }
@@ -1408,7 +1530,6 @@ static int rocm_cache_install(int allocation_device,
                          "selective cache upload")) {
             rocm_cache_rollback_unpublished_slab(
                     allocation_device, allocation_tier, slab, want, slab_id);
-            if (previous >= 0) (void)hipSetDevice(previous);
             free(pending);
             return 7;
         }
@@ -1424,7 +1545,6 @@ static int rocm_cache_install(int allocation_device,
                      "selective cache upload sync")) {
         rocm_cache_rollback_unpublished_slab(
                 allocation_device, allocation_tier, slab, want, slab_id);
-        if (previous >= 0) (void)hipSetDevice(previous);
         free(pending);
         return 7;
     }
@@ -1439,8 +1559,31 @@ static int rocm_cache_install(int allocation_device,
     free(pending);
     rocm_cache_sort();
     g_gpu[allocation_tier].used_bytes += (size_t)want;
-    if (previous >= 0) (void)hipSetDevice(previous);
     return 0;
+}
+
+static int rocm_cache_install(int allocation_device,
+                              int entry_device,
+                              const char *host_base,
+                              uint64_t host_size,
+                              uint64_t key_bias,
+                              const ds4_tensor_range *ranges,
+                              int n_ranges,
+                              int filter_target) {
+    enum { ROCM_CACHE_DEVICE_RESTORE_ERROR = 12 };
+    rocm_physical_device_guard guard;
+    if (!rocm_physical_device_guard_begin(
+                &guard, "get active device before selective cache install")) {
+        return ROCM_CACHE_DEVICE_RESTORE_ERROR;
+    }
+    const int result = rocm_cache_install_unscoped(
+            allocation_device, entry_device, host_base, host_size, key_bias,
+            ranges, n_ranges, filter_target);
+    if (!rocm_physical_device_guard_restore(
+                &guard, "restore device after selective cache install")) {
+        return ROCM_CACHE_DEVICE_RESTORE_ERROR;
+    }
+    return result;
 }
 
 extern "C" int ds4_gpu_device_cache_tensors(

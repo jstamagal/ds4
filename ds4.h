@@ -156,8 +156,9 @@ typedef struct {
      * retained as a source-compatible alias for existing embedders. */
     bool gpu_tensor_parallel;
     bool cuda_tensor_parallel;
-    /* Keep routed MoE weights in CPU RAM and stage only the selected experts
-     * into a per-GPU cache.  This is independent of SSD streaming. */
+    /* Keep routed MoE weights in CPU RAM and stage only selected experts into
+     * a per-GPU cache. ROCm local TP treats this and SSD streaming as explicit,
+     * mutually exclusive dynamic-expert sources. */
     bool cpu_moe_offload;
     bool ssd_streaming;
     bool ssd_streaming_cold;

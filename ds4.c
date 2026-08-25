@@ -14956,6 +14956,50 @@ static void print_vec_stats(const char *name, const float *x, uint64_t n) {
         name, minv, maxv, sqrt(ss / (double)n));
 }
 
+#if !defined(DS4_NO_GPU) || defined(DS4_TEST_HOOKS)
+typedef struct {
+    int tier;
+    uint32_t first_layer;
+    uint32_t end_layer;
+} metal_graph_prefill_stage;
+
+static bool metal_graph_build_prefill_stages(
+        const int                  *placement,
+        metal_graph_prefill_stage *stages,
+        uint32_t                  *n_stages) {
+    if (!placement || !stages || !n_stages) return false;
+    uint32_t ns = 0;
+    int prev_tier = -1;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const int tier = placement[il + 1];
+        if (tier < 0 || tier >= DS4_MAX_GPUS) return false;
+        if (il == 0 || tier != prev_tier) {
+            if (ns >= DS4_MAX_GPUS) return false;
+            stages[ns].tier = tier;
+            stages[ns].first_layer = il;
+            stages[ns].end_layer = il + 1u;
+            ns++;
+            prev_tier = tier;
+        } else {
+            stages[ns - 1u].end_layer = il + 1u;
+        }
+    }
+    *n_stages = ns;
+    return ns != 0;
+}
+
+static bool metal_graph_prefill_pipeline_placement_eligible(
+        const int *placement,
+        int        embedding_tier) {
+    metal_graph_prefill_stage stages[DS4_MAX_GPUS];
+    uint32_t n_stages = 0;
+    return metal_graph_build_prefill_stages(
+                   placement, stages, &n_stages) &&
+           n_stages >= 2 &&
+           stages[0].tier == embedding_tier;
+}
+#endif
+
 #ifndef DS4_NO_GPU
 /*
  * Apple Metal stores the persistent attention-compressed KV cache in F16.  The
@@ -15163,6 +15207,8 @@ typedef struct {
     ds4_gpu_tensor *mtp_raw_cache;
     uint32_t mtp_n_raw;
     uint32_t prefill_cap;
+    uint32_t prefill_scratch_reserve_tokens;
+    bool prefill_kernels_warmed;
     uint32_t raw_window;
     uint32_t batch_token_offset;
 
@@ -16503,6 +16549,11 @@ static bool metal_graph_cuda_tp_moe_pack_handoff_requested(void) {
 static bool metal_graph_cuda_tp_moe_copy3_handoff_requested(void) {
 #if defined(__APPLE__)
     return false;
+#elif defined(DS4_ROCM_BUILD)
+    /* One ordered transport transaction is measurably faster than three
+     * separately bridged norm/ID/weight copies on a V620 pair.  Keep the
+     * existing environment flag as an explicit rollback (`=0`). */
+    return metal_graph_tp_env_flag("DS4_CUDA_TP_MOE_COPY3", true);
 #else
     return metal_graph_tp_env_flag("DS4_CUDA_TP_MOE_COPY3", false);
 #endif
@@ -16925,13 +16976,15 @@ static bool metal_graph_alloc_raw_cap(
     g->cuda_tp_prefill_attn_output =
         g->cuda_tp_decode && metal_graph_cuda_tp_prefill_attn_output_requested();
 #ifdef DS4_ROCM_BUILD
-    /* The gfx1030 TP attention wrappers currently require all tensor
-     * descriptors passed to a launch to belong to its execution tier.  A
-     * V620 pair supports P2P transport, but handing the home-tier heads
-     * pointer directly to the partner wrapper is rejected before launch.
-     * Use the ordered xdev tail copy until peer-pointer execution has its own
-     * tested ROCm kernel contract. */
-    g->cuda_tp_attn_peer_read = false;
+    /* Direct partner-kernel reads of the home-tier heads remove the per-layer
+     * tail copy.  Keep the new ROCm contract opt-in until full-model A/B has
+     * established both numerical parity and a sustained win.  The generic
+     * CUDA flag remains an immediate rollback, and forced host-bounce mode
+     * must never select a direct peer-pointer path. */
+    g->cuda_tp_attn_peer_read =
+        g->cuda_tp_attn_peer_read &&
+        metal_graph_tp_env_flag("DS4_ROCM_TP_ATTN_PEER_READ", false) &&
+        getenv("DS4_FORCE_HOST_BOUNCE") == NULL;
     if (g->cpu_moe_offload) {
         /* These CUDA-only shortcuts either hand a home-device selected view
          * to the partner's RAM cache or fuse the peer routed add through a
@@ -21821,7 +21874,13 @@ static bool metal_graph_dynamic_moe_prepare_selected(
         uint32_t                  n_selected,
         int                       home_tier,
         int                       partner_tier,
-        uint64_t                  selected_event) {
+        uint64_t                  selected_event,
+        uint32_t                 *home_rank_mask,
+        bool                     *cache_aware_assignment_active) {
+    if (home_rank_mask) *home_rank_mask = 0x07u;
+    if (cache_aware_assignment_active) {
+        *cache_aware_assignment_active = false;
+    }
     if (!g || !g->cpu_moe_offload) return true;
     uint64_t gate_expert_bytes = 0;
     uint64_t down_expert_bytes = 0;
@@ -21837,13 +21896,22 @@ static bool metal_graph_dynamic_moe_prepare_selected(
         graph_stream_expert_table_make(model, layer, il,
                                        gate_expert_bytes,
                                        down_expert_bytes);
-    const int prepared = selected_event != 0
-        ? ds4_gpu_cpu_moe_offload_prepare_selected_after_event(
+    int assignment_active = 0;
+    const int prepared = home_rank_mask && cache_aware_assignment_active
+        ? ds4_gpu_cpu_moe_offload_prepare_selected_assigned(
                 &table, selected, n_tokens, n_selected,
-                home_tier, partner_tier, selected_event)
-        : ds4_gpu_cpu_moe_offload_prepare_selected(
-                &table, selected, n_tokens, n_selected,
-                home_tier, partner_tier);
+                home_tier, partner_tier, selected_event,
+                home_rank_mask, &assignment_active)
+        : selected_event != 0
+            ? ds4_gpu_cpu_moe_offload_prepare_selected_after_event(
+                    &table, selected, n_tokens, n_selected,
+                    home_tier, partner_tier, selected_event)
+            : ds4_gpu_cpu_moe_offload_prepare_selected(
+                    &table, selected, n_tokens, n_selected,
+                    home_tier, partner_tier);
+    if (cache_aware_assignment_active) {
+        *cache_aware_assignment_active = assignment_active != 0;
+    }
     if (!prepared) {
         fprintf(stderr,
                 "ds4: %s top-k expert staging failed for layer %u "
@@ -24040,6 +24108,20 @@ static bool metal_graph_encode_decode_layer_phase(
     uint64_t cuda_tp_ep_return_bytes = 0;
     bool cuda_tp_shared_fold_peer_tmp = false;
     bool dynamic_moe_shared_gate_up_early = false;
+    bool dynamic_moe_cache_assignment_requested = false;
+#if defined(DS4_ROCM_BUILD)
+    dynamic_moe_cache_assignment_requested =
+        g->cpu_moe_offload && DS4_N_EXPERT_USED == 6u &&
+        !g->quality &&
+        !cuda_tp_shared_fold &&
+        metal_graph_tp_env_flag(
+                "DS4_ROCM_CPU_MOE_CACHE_AWARE_ASSIGNMENT", true) &&
+        ((layer->ffn_gate_exps->type == DS4_TENSOR_Q2_K &&
+          layer->ffn_down_exps->type == DS4_TENSOR_Q2_K) ||
+         (layer->ffn_gate_exps->type == DS4_TENSOR_IQ2_XXS &&
+          (layer->ffn_down_exps->type == DS4_TENSOR_Q2_K ||
+           layer->ffn_down_exps->type == DS4_TENSOR_IQ2_XXS)));
+#endif
     if (ok && cuda_tp_moe_requested && !cuda_tp_moe) {
         fprintf(stderr,
                 "ds4: GPU decode TP cannot split routed MoE for tier %d "
@@ -24059,19 +24141,34 @@ static bool metal_graph_encode_decode_layer_phase(
         }
         const uint32_t tp_experts = cuda_tp_ep
             ? DS4_N_EXPERT_USED : DS4_N_EXPERT_USED / 2u;
+        const uint32_t handoff_experts =
+            dynamic_moe_cache_assignment_requested
+            ? DS4_N_EXPERT_USED : tp_experts;
         const uint64_t tp_selected_bytes = (uint64_t)tp_experts * sizeof(int32_t);
         const uint64_t tp_weights_bytes = (uint64_t)tp_experts * sizeof(float);
-        const uint64_t peer_selected_offset = cuda_tp_ep ? 0 : tp_selected_bytes;
-        const uint64_t peer_weights_offset = cuda_tp_ep ? 0 : tp_weights_bytes;
+        const uint64_t handoff_selected_bytes =
+            (uint64_t)handoff_experts * sizeof(int32_t);
+        const uint64_t handoff_weights_bytes =
+            (uint64_t)handoff_experts * sizeof(float);
+        const uint64_t peer_selected_offset =
+            (cuda_tp_ep || dynamic_moe_cache_assignment_requested)
+            ? 0 : tp_selected_bytes;
+        const uint64_t peer_weights_offset =
+            (cuda_tp_ep || dynamic_moe_cache_assignment_requested)
+            ? 0 : tp_weights_bytes;
         ds4_gpu_tensor local_selected;
         ds4_gpu_tensor local_weights;
         ds4_gpu_tensor peer_selected_src;
         ds4_gpu_tensor peer_weights_src;
+        ds4_gpu_tensor fixed_peer_selected;
+        ds4_gpu_tensor fixed_peer_weights;
         ds4_gpu_tensor packed_peer_ffn_norm;
         ds4_gpu_tensor packed_peer_selected;
         ds4_gpu_tensor packed_peer_weights;
         ds4_gpu_tensor direct_peer_down;
         ds4_gpu_tensor *peer_down_output = NULL;
+        uint32_t dynamic_moe_home_rank_mask = 0x07u;
+        bool dynamic_moe_cache_assignment_active = false;
         cuda_tp_ep_return_bytes =
             (uint64_t)(g->cuda_tp_ep_pack_exact ? 4u : DS4_N_EXPERT_USED) *
             DS4_N_EMBD * sizeof(float);
@@ -24122,19 +24219,19 @@ static bool metal_graph_encode_decode_layer_phase(
         ok = metal_graph_borrow_tensor_view(&local_selected,
                                             metal_graph_router_selected(g),
                                             0,
-                                            tp_selected_bytes) &&
+                                            handoff_selected_bytes) &&
              metal_graph_borrow_tensor_view(&local_weights,
                                             metal_graph_router_weights(g),
                                             0,
-                                            tp_weights_bytes) &&
+                                            handoff_weights_bytes) &&
              metal_graph_borrow_tensor_view(&peer_selected_src,
                                             metal_graph_router_selected(g),
                                             peer_selected_offset,
-                                            tp_selected_bytes) &&
+                                            handoff_selected_bytes) &&
              metal_graph_borrow_tensor_view(&peer_weights_src,
                                             metal_graph_router_weights(g),
                                             peer_weights_offset,
-                                            tp_weights_bytes);
+                                            handoff_weights_bytes);
         if (ok && cuda_tp_moe_peer_read) {
             ok = ds4_gpu_tensor_wait_xdev(metal_graph_router_weights(g),
                                           cuda_tp_partner_tier) != 0;
@@ -24151,8 +24248,10 @@ static bool metal_graph_encode_decode_layer_phase(
         } else if (ok && g->cuda_tp_moe_pack_handoff) {
             const uint64_t norm_bytes = (uint64_t)DS4_N_EMBD * sizeof(float);
             const uint64_t packed_selected_off = norm_bytes;
-            const uint64_t packed_weights_off = packed_selected_off + tp_selected_bytes;
-            const uint64_t packed_bytes = packed_weights_off + tp_weights_bytes;
+            const uint64_t packed_weights_off =
+                packed_selected_off + handoff_selected_bytes;
+            const uint64_t packed_bytes =
+                packed_weights_off + handoff_weights_bytes;
             ok = metal_graph_borrow_tensor_view(&packed_peer_ffn_norm,
                                                 g->tp_peer_tmp_by_tier[cuda_tp_partner_tier],
                                                 0,
@@ -24160,11 +24259,11 @@ static bool metal_graph_encode_decode_layer_phase(
                  metal_graph_borrow_tensor_view(&packed_peer_selected,
                                                 g->tp_peer_tmp_by_tier[cuda_tp_partner_tier],
                                                 packed_selected_off,
-                                                tp_selected_bytes) &&
+                                                handoff_selected_bytes) &&
                  metal_graph_borrow_tensor_view(&packed_peer_weights,
                                                 g->tp_peer_tmp_by_tier[cuda_tp_partner_tier],
                                                 packed_weights_off,
-                                                tp_weights_bytes);
+                                                handoff_weights_bytes);
             if (ok) {
                 ok = ds4_gpu_moe_handoff_pack_tensor(
                         g->tp_peer_tmp_by_tier[cuda_tp_home_tier],
@@ -24172,7 +24271,7 @@ static bool metal_graph_encode_decode_layer_phase(
                         &peer_selected_src,
                         &peer_weights_src,
                         DS4_N_EMBD,
-                        tp_experts) != 0;
+                        handoff_experts) != 0;
             }
             if (ok) {
                 ok = ds4_gpu_tensor_copy_xdev(
@@ -24190,20 +24289,20 @@ static bool metal_graph_encode_decode_layer_phase(
                     (uint64_t)DS4_N_EMBD * sizeof(float),
                     g->router_selected_by_tier[cuda_tp_partner_tier],
                     &peer_selected_src,
-                    tp_selected_bytes,
+                    handoff_selected_bytes,
                     g->router_weights_by_tier[cuda_tp_partner_tier],
                     &peer_weights_src,
-                    tp_weights_bytes) != 0;
+                    handoff_weights_bytes) != 0;
         } else if (ok) {
             ok = ds4_gpu_tensor_copy_xdev(g->ffn_norm_by_tier[cuda_tp_partner_tier],
                                           metal_graph_ffn_norm(g),
                                           (uint64_t)DS4_N_EMBD * sizeof(float)) != 0 &&
                  ds4_gpu_tensor_copy_xdev(g->router_selected_by_tier[cuda_tp_partner_tier],
                                           &peer_selected_src,
-                                          tp_selected_bytes) != 0 &&
+                                          handoff_selected_bytes) != 0 &&
                  ds4_gpu_tensor_copy_xdev(g->router_weights_by_tier[cuda_tp_partner_tier],
                                           &peer_weights_src,
-                                          tp_weights_bytes) != 0;
+                                          handoff_weights_bytes) != 0;
         }
 
         /* Record router completion before the handoff above, then restore the
@@ -24234,7 +24333,28 @@ static bool metal_graph_encode_decode_layer_phase(
                     g, model, layer, il, metal_graph_router_selected(g),
                     1u, DS4_N_EXPERT_USED,
                     cuda_tp_home_tier, cuda_tp_partner_tier,
-                    selected_event);
+                    selected_event,
+                    dynamic_moe_cache_assignment_requested
+                        ? &dynamic_moe_home_rank_mask : NULL,
+                    dynamic_moe_cache_assignment_requested
+                        ? &dynamic_moe_cache_assignment_active : NULL);
+        }
+        if (ok && dynamic_moe_cache_assignment_requested &&
+            !dynamic_moe_cache_assignment_active) {
+            ok = metal_graph_borrow_tensor_view(
+                        &fixed_peer_selected,
+                        peer_selected,
+                        tp_selected_bytes,
+                        tp_selected_bytes) &&
+                 metal_graph_borrow_tensor_view(
+                        &fixed_peer_weights,
+                        peer_weights,
+                        tp_weights_bytes,
+                        tp_weights_bytes);
+            if (ok) {
+                peer_selected = &fixed_peer_selected;
+                peer_weights = &fixed_peer_weights;
+            }
         }
 
         bool switched_to_partner = false;
@@ -24419,6 +24539,26 @@ static bool metal_graph_encode_decode_layer_phase(
                             cuda_tp_ep_return_bytes,
                             true);
                 }
+            } else if (dynamic_moe_cache_assignment_active) {
+#if defined(DS4_ROCM_BUILD)
+                const uint64_t assigned_slot_bytes =
+                    3ull * routed_out_dim * sizeof(float);
+                ok = ds4_gpu_tensor_copy_xdev_ordered(
+                        g->tp_peer_tmp_by_tier[cuda_tp_home_tier],
+                        g->routed_down_by_tier[cuda_tp_partner_tier],
+                        assigned_slot_bytes) != 0;
+                if (ok) {
+                    ok = ds4_gpu_routed_moe_cache_assigned_combine_tensor(
+                            metal_graph_routed_out(g),
+                            metal_graph_routed_down(g),
+                            g->tp_peer_tmp_by_tier[cuda_tp_home_tier],
+                            metal_graph_router_selected(g),
+                            dynamic_moe_home_rank_mask,
+                            (uint32_t)routed_out_dim) != 0;
+                }
+#else
+                ok = false;
+#endif
             } else if (cuda_tp_moe_delay_reduce &&
                 !cuda_tp_shared && !cuda_tp_shared_fold) {
                 /* Defer the peer routed-half copy until after the shared
@@ -27982,9 +28122,76 @@ static bool metal_graph_warmup_prefill_kernels(
         const ds4_model   *model,
         const ds4_weights *weights,
         uint32_t           n_tokens) {
-    static bool warmed = false;
-    if (g && g->ssd_streaming) return true;
-    if (warmed) return true;
+    if (!g || !model || !weights) return false;
+
+#ifdef DS4_ROCM_BUILD
+    /*
+     * A dynamic RAM/SSD expert cache eventually consumes all of its planned
+     * VRAM.  With bilateral gfx1030 peer mappings, freeing an old legacy
+     * hipMalloc scratch block does not reliably return reusable heap space;
+     * allocate the configured-prefill high-water mark before the first expert
+     * cache fill instead of trying to grow it under pressure.
+     *
+     * Cover the largest normal linear DeepSeek prefill temporary:
+     *   - F16 activation conversion: tokens * HC width * sizeof(f16)
+     *   - attention A GEMM: packed heads (f16) + packed low rows (f32)
+     *   - packed attention A/B: packed heads + low rows (both f16)
+     * Quadratic fallback attention scratch is intentionally excluded: the
+     * normal DeepSeek path uses the bounded online/window kernels, and the
+     * allocator planner carries 512 MiB rather than a multi-GiB fallback.
+     */
+    if ((g->cpu_moe_offload || g->ssd_streaming) &&
+        g->prefill_scratch_reserve_tokens < g->prefill_cap) {
+        const uint64_t cap = g->prefill_cap;
+        const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
+        const uint64_t heads_dim = (uint64_t)DS4_N_HEAD * DS4_N_HEAD_DIM;
+        const uint64_t low_dim = (uint64_t)DS4_N_OUT_GROUP * DS4_N_LORA_O;
+        uint64_t reserve_elems = hc_dim;
+        uint64_t reserve_bytes_per_token = reserve_elems * sizeof(uint16_t);
+        const uint64_t attention_a_bytes_per_token =
+            heads_dim * sizeof(uint16_t) + low_dim * sizeof(float);
+        const uint64_t attention_packed_bytes_per_token =
+            (heads_dim + low_dim) * sizeof(uint16_t);
+        if (attention_a_bytes_per_token > reserve_bytes_per_token) {
+            reserve_bytes_per_token = attention_a_bytes_per_token;
+        }
+        if (attention_packed_bytes_per_token > reserve_bytes_per_token) {
+            reserve_bytes_per_token = attention_packed_bytes_per_token;
+        }
+        if (reserve_bytes_per_token == 0 ||
+            cap > UINT64_MAX / reserve_bytes_per_token) {
+            fprintf(stderr,
+                    "ds4: ROCm configured-prefill scratch size overflow "
+                    "(tokens=%u)\n",
+                    g->prefill_cap);
+            return false;
+        }
+        const uint64_t reserve_bytes = cap * reserve_bytes_per_token;
+        if (!ds4_gpu_rocm_reserve_tmp_scratch_all_tiers(reserve_bytes)) {
+            fprintf(stderr,
+                    "ds4: ROCm could not reserve %.2f MiB per tier for the "
+                    "configured %u-token prefill before dynamic %s expert "
+                    "cache fill\n",
+                    (double)reserve_bytes / 1048576.0,
+                    g->prefill_cap,
+                    g->ssd_moe_offload || g->ssd_streaming ? "SSD" : "RAM");
+            return false;
+        }
+        g->prefill_scratch_reserve_tokens = g->prefill_cap;
+        fprintf(stderr,
+                "ds4: ROCm reserved %.2f MiB temporary workspace per tier "
+                "for configured prefill cap %u (%s expert source)\n",
+                (double)reserve_bytes / 1048576.0,
+                g->prefill_cap,
+                g->ssd_moe_offload || g->ssd_streaming ? "SSD" : "RAM");
+    }
+#endif
+
+    /* Legacy streaming graphs do not guarantee that a complete layer tensor
+     * is mapped for this optional pipeline warmup.  The ROCm scratch reserve
+     * above is source-neutral and has already run for explicit SSD mode. */
+    if (g->ssd_streaming) return true;
+    if (g->prefill_kernels_warmed) return true;
 #ifndef DS4_ROCM_BUILD
     if (getenv("DS4_METAL_NO_PREFILL_KERNEL_WARMUP") != NULL) return true;
 #endif
@@ -27996,13 +28203,22 @@ static bool metal_graph_warmup_prefill_kernels(
      */
     if (n_tokens <= 8) return true;
 
-    /* (B6 fix, ): warm-up uses layer-0's hc_attn_fn
-     * weight, which in multi-tier is resolved on placement[1]'s tier.
+    const ds4_layer_weights *warm_layer = weights_first_bound_layer(weights);
+    if (!warm_layer || !warm_layer->hc_attn_fn) return true;
+    const uint32_t warm_il = (uint32_t)(warm_layer - weights->layer);
+    uint32_t warm_tokens = n_tokens > 32u ? 32u : n_tokens;
+    if (warm_tokens > g->prefill_cap) warm_tokens = g->prefill_cap;
+    if (warm_tokens <= 8u) return true;
+
+    /* Warm-up uses the first locally bound layer's hc_attn_fn weight, which
+     * is important for distributed slices that do not own layer 0.  In a
+     * multi-tier graph it resolves on placement[warmed_layer + 1]'s tier.
      * Switch active_tier so the F16 matmul reads/writes the correct
      * Class P scratch and resolves the weight on the right device.
      * Single-tier (g->placement == NULL): no-op. */
     if (g->placement) {
-        if (!metal_graph_set_active_tier_batch(g, g->placement[1], n_tokens)) return false;
+        if (!metal_graph_set_active_tier_batch(
+                g, g->placement[warm_il + 1u], warm_tokens)) return false;
     }
     const uint64_t hc_dim = (uint64_t)DS4_N_HC * DS4_N_EMBD;
 
@@ -28012,10 +28228,10 @@ static bool metal_graph_warmup_prefill_kernels(
                  metal_graph_batch_hc_mix(g),
                  metal_graph_batch_flat_hc(g),
                  model,
-                 weights->layer[0].hc_attn_fn,
+                 warm_layer->hc_attn_fn,
                  metal_graph_batch_cur_hc(g),
                  hc_dim,
-                 n_tokens);
+                 warm_tokens);
     }
     if (ok) ok = ds4_gpu_end_commands() != 0;
     if (!ok) {
@@ -28023,7 +28239,7 @@ static bool metal_graph_warmup_prefill_kernels(
         return false;
     }
 
-    warmed = true;
+    g->prefill_kernels_warmed = true;
     return true;
 }
 
@@ -34254,37 +34470,6 @@ static void gpu_graph_report_prefill_display_progress(
                      (int)(start + (uint32_t)done), total);
 }
 
-typedef struct {
-    int tier;
-    uint32_t first_layer;
-    uint32_t end_layer;
-} metal_graph_prefill_stage;
-
-static bool metal_graph_build_prefill_stages(
-        const ds4_gpu_graph          *g,
-        metal_graph_prefill_stage    *stages,
-        uint32_t                     *n_stages) {
-    if (!g || !g->placement || !stages || !n_stages) return false;
-    uint32_t ns = 0;
-    int prev_tier = -1;
-    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
-        const int tier = g->placement[il + 1];
-        if (tier < 0 || tier >= DS4_MAX_GPUS) return false;
-        if (il == 0 || tier != prev_tier) {
-            if (ns >= DS4_MAX_GPUS) return false;
-            stages[ns].tier = tier;
-            stages[ns].first_layer = il;
-            stages[ns].end_layer = il + 1u;
-            ns++;
-            prev_tier = tier;
-        } else {
-            stages[ns - 1u].end_layer = il + 1u;
-        }
-    }
-    *n_stages = ns;
-    return ns != 0;
-}
-
 static bool metal_graph_encode_prefill_stage_batch(
         ds4_gpu_graph              *g,
         const ds4_model            *model,
@@ -34340,7 +34525,8 @@ static bool metal_graph_prefill_pipeline_stage_major(
     g->pipeline_capture_chunk_start = start;
     g->pipeline_capture_chunk_len =
         g->dspark_capture_enabled ? n_tokens : 0;
-    if (!metal_graph_build_prefill_stages(g, stages, &n_stages) || n_stages < 2) {
+    if (!metal_graph_build_prefill_stages(
+                g->placement, stages, &n_stages) || n_stages < 2) {
         return false;
     }
     if (stages[0].tier != g->emb_tier) {
@@ -34626,12 +34812,17 @@ static bool metal_graph_prefill_layer_major(
     double execute_s = 0.0;
 
     const uint32_t pipeline_mb = metal_graph_cuda_prefill_pipeline_microbatch();
+    /* GPU TP may use a partner only for expert/output shards while every
+     * transformer layer stays on one home tier.  In that valid one-stage
+     * layout this optimization is inapplicable; use ordinary prefill. */
     if (!split_commands &&
         !profile &&
         imatrix == NULL &&
         metal_graph_cuda_prefill_pipeline_requested(g) &&
         pipeline_mb != 0 &&
-        pipeline_mb < n_tokens) {
+        pipeline_mb < n_tokens &&
+        metal_graph_prefill_pipeline_placement_eligible(
+                g->placement, g->emb_tier)) {
         return metal_graph_prefill_pipeline_stage_major(g,
                                                         model,
                                                         weights,
@@ -57851,6 +58042,19 @@ static int engine_install_dynamic_moe_source(ds4_engine *e) {
                 DS4_GPU_MOE_EXPERT_SOURCE_NONE, NULL, 0);
         return -1;
     }
+    const uint64_t registered_expert_keys =
+        (uint64_t)routed_layers * DS4_N_EXPERT;
+    if (exact_experts != 0 && exact_experts > registered_expert_keys) {
+        fprintf(stderr,
+                "ds4: exact %u-expert SSD cache request exceeds the %llu "
+                "registered layer/expert keys per tier; refusing instead of "
+                "silently shrinking it\n",
+                exact_experts,
+                (unsigned long long)registered_expert_keys);
+        (void)ds4_gpu_set_moe_expert_source(
+                DS4_GPU_MOE_EXPERT_SOURCE_NONE, NULL, 0);
+        return -1;
+    }
 
     fprintf(stderr,
             source_is_ssd
@@ -57890,7 +58094,9 @@ static int engine_install_gpu_placement(ds4_engine *e) {
     if (has_cpu_spill) {
         fprintf(stderr,
             "ds4: non-routed model/runtime placement spills to CPU; "
-            "--cpu-moe-offload separates routed expert storage only.\n"
+            "the selected dynamic routed-expert source "
+            "(--cpu-moe-offload or --ssd-streaming) separates routed "
+            "expert storage only.\n"
             "ds4: Raise --gpu-vram budgets or lower the requested context. "
             "Aborting engine creation.\n");
         return -1;
@@ -57978,6 +58184,13 @@ int ds4_test_bind_model_file_for_map(
         int fd, const void *model_map,
         int (*bind)(int fd, const void *model_map)) {
     return engine_bind_model_file_for_map(fd, model_map, bind);
+}
+
+int ds4_test_prefill_pipeline_placement_eligible(
+        const int *placement,
+        int        embedding_tier) {
+    return metal_graph_prefill_pipeline_placement_eligible(
+            placement, embedding_tier) ? 1 : 0;
 }
 
 static int ds4_test_make_engine(
@@ -58705,6 +58918,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
         e->cuda_tensor_parallel &&
         DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 &&
         gpu_cfg && gpu_cfg->n_gpus >= 2 && (gpu_cfg->n_gpus & 1) == 0;
+    if (e->ssd_streaming && local_tp_ssd_source &&
+        (e->ssd_streaming_cold ||
+         e->ssd_streaming_preload_experts != 0 ||
+         e->ssd_streaming_full_layers_set)) {
+        fprintf(stderr,
+                "ds4: local ROCm TP uses its per-tier SSD expert LRU; "
+                "--ssd-streaming-cold, --ssd-streaming-preload-experts, and "
+                "--ssd-streaming-full-layers control only the legacy "
+                "single-device streamer and are ignored here\n");
+    }
 #endif
     if (e->ssd_streaming && e->ssd_streaming_cache_bytes != 0 &&
         !local_tp_ssd_source) {
@@ -58806,7 +59029,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
                         (1024.0 * 1024.0 * 1024.0));
             fprintf(stderr,
                     "ds4: non-routed model/runtime placement spills to CPU; "
-                    "--cpu-moe-offload separates routed expert storage only.\n");
+                    "the selected dynamic routed-expert source "
+                    "(--cpu-moe-offload or --ssd-streaming) separates routed "
+                    "expert storage only.\n");
             fprintf(stderr,
                     "ds4: --gpu-vram placement does not fit at the requested "
                     "context (ctx hint = %d):\n"
@@ -58935,8 +59160,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
              * selected source reads its misses from SSD. */
             if (!ds4_gpu_set_ssd_streaming(false)) {
                 fprintf(stderr,
-                        "ds4: failed to disable legacy ROCm SSD streaming "
-                        "state before multi-tier startup\n");
+                        "ds4: failed to reset the legacy single-device ROCm "
+                        "streamer before per-tier expert-source startup\n");
                 ds4_engine_close(e);
                 *out = NULL;
                 return 1;
@@ -62159,11 +62384,16 @@ void ds4_session_gpu_warmup(ds4_session *s) {
     if (DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4) return;
     if (!metal_graph_batch_hc_mix(&s->graph) ||
         !metal_graph_batch_flat_hc(&s->graph)) return;
-    if (!s->engine->weights.layer[0].hc_attn_fn) return;
+    const ds4_layer_weights *warm_layer =
+        weights_first_bound_layer(&s->engine->weights);
+    if (!warm_layer || !warm_layer->hc_attn_fn) return;
+    uint32_t warm_tokens = s->graph.prefill_cap;
+    if (warm_tokens > 32u) warm_tokens = 32u;
+    if (warm_tokens == 0u) return;
     (void)metal_graph_warmup_prefill_kernels(&s->graph,
                                              &s->engine->model,
                                              &s->engine->weights,
-                                             32);
+                                             warm_tokens);
 #else
     (void)s;
 #endif
@@ -66261,7 +66491,7 @@ static bool metal_graph_encode_routed_session_batch(
         ok = metal_graph_dynamic_moe_prepare_selected(
                 g, model, layer, il, &local_selected,
                 (uint32_t)count, DS4_N_EXPERT_USED,
-                home_tier, partner_tier, 0);
+                home_tier, partner_tier, 0, NULL, NULL);
     }
 
     if (ok) {
@@ -66496,7 +66726,7 @@ static bool metal_graph_encode_mixed_routed_rows(
         ok = metal_graph_dynamic_moe_prepare_selected(
                 g, model, layer, il, &local_selected,
                 total_rows, DS4_N_EXPERT_USED,
-                home_tier, partner_tier, 0);
+                home_tier, partner_tier, 0, NULL, NULL);
     }
     if (ok) {
         ok = ds4_gpu_tensor_copy_xdev3_default_dst(

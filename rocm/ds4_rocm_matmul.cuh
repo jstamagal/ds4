@@ -663,15 +663,15 @@ extern "C" int ds4_gpu_matmul_q8_0_kslice_rows_tensor(
         return 0;
     }
 
-    int previous_tier = -1;
+    rocm_tensor_tier_scope tier_scope = {};
     const int tier = rocm_tensor_tier(out);
-    if (!rocm_enter_tensor_tier(tier, &previous_tier)) return 0;
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
 
     const unsigned char *wptr =
         (const unsigned char *)cuda_model_range_ptr(
             model_map, weight_offset, weight_bytes, "q8_0_kslice");
     if (!wptr) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
 
@@ -681,17 +681,17 @@ extern "C" int ds4_gpu_matmul_q8_0_kslice_rows_tensor(
         !cuda_u64_mul_checked(quant_blocks, 32u, &xq_bytes) ||
         xq_bytes > UINT64_MAX - 15u ||
         !cuda_u64_mul_checked(quant_blocks, sizeof(float), &scale_bytes)) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     scale_offset = (xq_bytes + 15u) & ~15ull;
     if (!cuda_u64_add_checked(scale_offset, scale_bytes, &tmp_bytes)) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     void *tmp = cuda_tmp_alloc(tmp_bytes, "q8_0 kslice prequant");
     if (!tmp) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     int8_t *xq = (int8_t *)tmp;
@@ -725,8 +725,8 @@ extern "C" int ds4_gpu_matmul_q8_0_kslice_rows_tensor(
         ok = cuda_ok(cudaGetLastError(),
                      "matmul_q8_0_kslice launch");
     }
-    rocm_leave_tensor_tier(previous_tier);
-    return ok;
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_matmul_q8_0_kslice_hc_expand_add_tensor(
@@ -786,8 +786,8 @@ extern "C" int ds4_gpu_matmul_q8_0_kslice_hc_expand_add_tensor(
         return 0;
     }
 
-    int previous_tier = -1;
-    if (!rocm_enter_tensor_tier(tier, &previous_tier)) return 0;
+    rocm_tensor_tier_scope tier_scope = {};
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
     const unsigned char *wptr =
         (const unsigned char *)cuda_model_range_ptr(
             model_map,
@@ -795,7 +795,7 @@ extern "C" int ds4_gpu_matmul_q8_0_kslice_hc_expand_add_tensor(
             weight_bytes,
             "q8_0_kslice_hc_expand_add");
     if (!wptr) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
 
@@ -804,18 +804,18 @@ extern "C" int ds4_gpu_matmul_q8_0_kslice_hc_expand_add_tensor(
     if (!cuda_u64_mul_checked(slice_blocks, 32u, &xq_bytes) ||
         xq_bytes > UINT64_MAX - 15u ||
         !cuda_u64_mul_checked(slice_blocks, sizeof(float), &scale_bytes)) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     scale_offset = (xq_bytes + 15u) & ~15ull;
     if (!cuda_u64_add_checked(scale_offset, scale_bytes, &tmp_bytes)) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     void *tmp = cuda_tmp_alloc(tmp_bytes,
                                "q8_0 kslice HC expand prequant");
     if (!tmp) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     int8_t *xq = (int8_t *)tmp;
@@ -853,8 +853,8 @@ extern "C" int ds4_gpu_matmul_q8_0_kslice_hc_expand_add_tensor(
             cudaGetLastError(),
             "matmul_q8_0_kslice_hc_expand_add launch");
     }
-    rocm_leave_tensor_tier(previous_tier);
-    return ok;
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_matmul_q8_0_decode_mpp_tensor(
@@ -1026,6 +1026,7 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
         uint64_t                out_dim,
         const ds4_gpu_tensor *x,
         const ds4_gpu_tensor *block_add,
+        const ds4_gpu_tensor *block_add2,
         const ds4_gpu_tensor *residual_hc,
         const ds4_gpu_tensor *split,
         uint32_t                n_embd,
@@ -1047,7 +1048,8 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
         residual_hc->bytes < hc_bytes ||
         split->bytes < split_bytes ||
         out_hc->bytes < hc_bytes ||
-        (block_add && block_add->bytes < out_dim * sizeof(float))) {
+        (block_add && block_add->bytes < out_dim * sizeof(float)) ||
+        (block_add2 && block_add2->bytes < out_dim * sizeof(float))) {
         return 0;
     }
     const char *wptr = cuda_model_range_ptr(model_map, weight_offset, weight_bytes, label ? label : "q8_0_hc_expand");
@@ -1063,6 +1065,7 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
                     (float *)out_hc->ptr,
                     (float *)block_out->ptr,
                     block_add ? (const float *)block_add->ptr : (const float *)block_out->ptr,
+                    block_add2 ? (const float *)block_add2->ptr : (const float *)block_out->ptr,
                     (const float *)residual_hc->ptr,
                     (const float *)split->ptr,
                     reinterpret_cast<const unsigned char *>(wptr),
@@ -1072,7 +1075,8 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
                     blocks * 34u,
                     n_embd,
                     n_hc,
-                    block_add ? 1 : 0);
+                    block_add ? 1 : 0,
+                    block_add2 ? 1 : 0);
             return cuda_ok(cudaGetLastError(), "matmul_q8_0_hc_expand f32 sharedx launch");
         }
         matmul_q8_0_hc_expand_f32_warp8_kernel<<<
@@ -1080,6 +1084,7 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
                 (float *)out_hc->ptr,
                 (float *)block_out->ptr,
                 block_add ? (const float *)block_add->ptr : (const float *)block_out->ptr,
+                block_add2 ? (const float *)block_add2->ptr : (const float *)block_out->ptr,
                 (const float *)residual_hc->ptr,
                 (const float *)split->ptr,
                 reinterpret_cast<const unsigned char *>(wptr),
@@ -1089,7 +1094,8 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
                 n_embd,
                 n_hc,
                 blocks,
-                block_add ? 1 : 0);
+                block_add ? 1 : 0,
+                block_add2 ? 1 : 0);
         return cuda_ok(cudaGetLastError(), "matmul_q8_0_hc_expand f32 launch");
     }
 
@@ -1114,6 +1120,7 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
             (float *)out_hc->ptr,
             (float *)block_out->ptr,
             block_add ? (const float *)block_add->ptr : (const float *)block_out->ptr,
+            block_add2 ? (const float *)block_add2->ptr : (const float *)block_out->ptr,
             (const float *)residual_hc->ptr,
             (const float *)split->ptr,
             reinterpret_cast<const unsigned char *>(wptr),
@@ -1126,6 +1133,7 @@ static int cuda_matmul_q8_0_hc_expand_tensor_labeled(
             blocks,
             rows_per_block,
             block_add ? 1 : 0,
+            block_add2 ? 1 : 0,
             use_dp4a);
     return cuda_ok(cudaGetLastError(), "matmul_q8_0_hc_expand rows launch");
 }

@@ -1433,11 +1433,16 @@ extern "C" int ds4_gpu_attention_output_low_q8_rows_exact_tensor(
         uint32_t group_cnt,
         const ds4_gpu_tensor *heads,
         uint32_t n_rows) {
+    const int execution_tier = rocm_tensor_tier(low);
+    const int heads_tier = rocm_tensor_tier(heads);
     if (!low || !heads || !model_map || group_dim == 0u || rank == 0u ||
         n_groups_total == 0u || group_cnt == 0u || n_rows == 0u ||
         group0 > n_groups_total ||
         group_cnt > n_groups_total - group0 ||
-        rocm_tensor_tier(low) != rocm_tensor_tier(heads)) {
+        execution_tier < 0 || execution_tier >= g_n_gpus ||
+        heads_tier < 0 || heads_tier >= g_n_gpus ||
+        (execution_tier != heads_tier &&
+         !g_gpu_peer_ok[execution_tier][heads_tier])) {
         return 0;
     }
 
@@ -1465,14 +1470,14 @@ extern "C" int ds4_gpu_attention_output_low_q8_rows_exact_tensor(
         return 0;
     }
 
-    int previous_tier = -1;
-    const int tier = rocm_tensor_tier(low);
-    if (!rocm_enter_tensor_tier(tier, &previous_tier)) return 0;
+    rocm_tensor_tier_scope tier_scope = {};
+    const int tier = execution_tier;
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
     const unsigned char *out_a =
         (const unsigned char *)cuda_model_range_ptr(
             model_map, a_offset, a_bytes, "attn_out_a_rows");
     if (!out_a) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
 
@@ -1482,18 +1487,18 @@ extern "C" int ds4_gpu_attention_output_low_q8_rows_exact_tensor(
         !cuda_u64_mul_checked(quant_blocks, 32u, &xq_bytes) ||
         xq_bytes > UINT64_MAX - 15u ||
         !cuda_u64_mul_checked(quant_blocks, sizeof(float), &scale_bytes)) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     scale_offset = (xq_bytes + 15u) & ~15ull;
     if (!cuda_u64_add_checked(scale_offset, scale_bytes, &tmp_bytes)) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     void *tmp = cuda_tmp_alloc(tmp_bytes,
                                "attention output group slice prequant");
     if (!tmp) {
-        rocm_leave_tensor_tier(previous_tier);
+        (void)rocm_leave_tensor_tier(&tier_scope);
         return 0;
     }
     int8_t *xq = (int8_t *)tmp;
@@ -1534,8 +1539,8 @@ extern "C" int ds4_gpu_attention_output_low_q8_rows_exact_tensor(
         ok = cuda_ok(cudaGetLastError(),
                      "attention output group slice launch");
     }
-    rocm_leave_tensor_tier(previous_tier);
-    return ok;
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_attention_output_low_q8_tensor(

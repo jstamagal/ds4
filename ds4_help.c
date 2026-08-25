@@ -180,10 +180,10 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
     opt(fp, c, "--ssd-streaming", "SSD-backed dynamic expert cache misses. For ROCm TP, this is the required file-backed source alternative to --cpu-moe-offload; the flags are mutually exclusive.");
-    opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
+    opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload. Not used by the local ROCm TP per-tier LRU.");
     opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache size. On local ROCm TP, N requests exactly N persistent slots per GPU tier (the backend transient reserve is additional; startup fails rather than shrinking N), while NGB caps each tier's total expert cache/workspace after graph, KV, and allocator safety reserves. Other backends retain their routed-prefill budget accounting.");
     opt(fp, c, "--ssd-streaming-full-layers N", "GLM Metal streaming: keep the first N routed layers fully resident. Default: auto from NGB expert budget; use 0 to disable.");
-    opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. DeepSeek auto-seeds by default; GLM demand-fills unless N is explicit.");
+    opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. DeepSeek auto-seeds by default; GLM demand-fills unless N is explicit. Not used by the local ROCm TP per-tier LRU.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
     opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Default: local GPU TP 2048; PRO long prompts 8192; others 4096.");
     if (full) {

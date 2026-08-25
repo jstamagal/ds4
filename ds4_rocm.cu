@@ -229,12 +229,17 @@ extern "C" int ds4_gpu_attention_output_q8_tp_tensor(
         uint64_t group_dim, uint64_t rank, uint32_t n_groups_total,
         uint32_t group0, uint32_t group_cnt, uint64_t out_dim,
         const ds4_gpu_tensor *heads) {
+    const int execution_tier = rocm_tensor_tier(out);
+    const int heads_tier = rocm_tensor_tier(heads);
     if (!out || !low || !heads || !model_map || group_dim == 0u ||
         rank == 0u || n_groups_total == 0u || group_cnt == 0u ||
         out_dim == 0u || group0 > n_groups_total ||
         group_cnt > n_groups_total - group0 ||
-        rocm_tensor_tier(out) != rocm_tensor_tier(low) ||
-        rocm_tensor_tier(out) != rocm_tensor_tier(heads)) {
+        execution_tier < 0 || execution_tier >= g_n_gpus ||
+        heads_tier < 0 || heads_tier >= g_n_gpus ||
+        execution_tier != rocm_tensor_tier(low) ||
+        (execution_tier != heads_tier &&
+         !g_gpu_peer_ok[execution_tier][heads_tier])) {
         return 0;
     }
 

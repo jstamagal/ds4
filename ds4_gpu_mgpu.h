@@ -1,7 +1,7 @@
-/* ds4_gpu_mgpu.h — multi-GPU plumbing types and APIs (v0).
+/* ds4_gpu_mgpu.h — accelerator multi-GPU plumbing types and APIs.
  *
  * This header carries the new multi-GPU additions for the multi-GPU plumbing PP work
- * (device-aware CUDA). It is included from ds4_cuda.cu and from
+ * (device-aware CUDA and ROCm). It is included from the accelerator backends and
  * downstream tasks that need access to g_gpu[], g_n_gpus, g_gpu_peer_ok[],
  * the ds4_gpu_config struct, and the new tensor APIs.
  *
@@ -13,10 +13,9 @@
  * file is the single source of truth for both ds4_cuda.cu and downstream
  * multi-GPU tasks without disturbing the legacy contract.
  *
- * The struct definitions reference CUDA-specific handle types via void *
- * placeholders so the header is safe to include from C builds, Metal
- * builds, and the CUDA build (where ds4_cuda.cu casts the void * back
- * to cudaStream_t / cublasHandle_t / cudaEvent_t internally).
+ * Backend handles use void * placeholders so the header is safe to include
+ * from C, Metal, CUDA, and ROCm builds. Each backend casts them to its native
+ * stream, BLAS-handle, and event types internally.
  */
 #ifndef DS4_GPU_MGPU_H
 #define DS4_GPU_MGPU_H
@@ -54,7 +53,7 @@ struct ds4_gpu_tensor {
     void    *ptr;
     uint64_t bytes;
     int      owner;
-    int      device_id;   /* -1 means legacy/untagged → treat as device 0 */
+    int      device_id;   /* logical tier; -1 means legacy/untagged tier 0 */
 };
 #ifndef DS4_GPU_TENSOR_DEFINED
 #define DS4_GPU_TENSOR_DEFINED
@@ -83,12 +82,12 @@ typedef struct {
 /* Tagged so headers (notably ds4.h) can forward-declare `struct
  * ds4_gpu_config` without dragging in this entire header. */
 typedef struct ds4_gpu_config {
-    int    device_indices[DS4_MAX_GPUS];   /* CUDA device IDs to use */
+    int    device_indices[DS4_MAX_GPUS];   /* physical backend device ordinals */
     /* Explicit per-device budget in bytes. The engine does NOT auto-fill
      * missing budgets - a value of 0 means "zero bytes of budget for
      * this slot" and (combined with reserves) will push placement to
      * CPU spill. Auto-detection (e.g. mapping --gpu-vram auto to
-     * cudaMemGetInfo) is the caller's job; see CLI flag wiring for the
+     * the backend memory-info API) is the caller's job; see CLI flag wiring for the
      * canonical CLI path. The engine emits a clear stderr and refuses
      * if n_gpus > 0 and every vram_bytes[] is 0 (almost certainly a
      * caller bug from zero-initializing the struct). */
@@ -98,9 +97,9 @@ typedef struct ds4_gpu_config {
 } ds4_gpu_config;
 
 typedef struct {
-    int    device_id;
-    void  *stream;             /* cudaStream_t under CUDA */
-    void  *cublas;             /* cublasHandle_t under CUDA */
+    int    device_id;          /* physical backend device ordinal */
+    void  *stream;             /* backend-native stream */
+    void  *cublas;             /* backend-native BLAS handle */
     int    cublas_ready;
     void  *scratch;
     size_t scratch_bytes;
@@ -110,7 +109,7 @@ typedef struct {
     size_t scratch_pending_bytes;
     size_t budget_bytes;
     size_t used_bytes;
-    void  *boundary_event;     /* cudaEvent_t under CUDA */
+    void  *boundary_event;     /* backend-native event */
 } ds4_gpu_ctx;
 
 extern ds4_gpu_ctx g_gpu[DS4_MAX_GPUS];
@@ -122,9 +121,9 @@ extern int         g_gpu_peer_ok[DS4_MAX_GPUS][DS4_MAX_GPUS];
  * device 0 and calls this. */
 int ds4_gpu_init_multi(const ds4_gpu_config *cfg);
 
-/* Caller-supplied struct alloc on a specific device. Returns 0 on
+/* Caller-supplied struct alloc on a logical tier. Returns 0 on
  * success, nonzero on error. Pair with ds4_gpu_tensor_free_in_place. */
-int  ds4_gpu_tensor_alloc_on(ds4_gpu_tensor *t, int device_id, uint64_t bytes);
+int  ds4_gpu_tensor_alloc_on(ds4_gpu_tensor *t, int logical_tier, uint64_t bytes);
 void ds4_gpu_tensor_free_in_place(ds4_gpu_tensor *t);
 
 /* Heap-allocated tensor on a specific logical tier; mirrors the legacy
@@ -144,9 +143,10 @@ void ds4_gpu_enable_q8_dequant_gemm(void);
  * tier records the home tier for accounting + free. */
 ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed_on(int tier, uint64_t bytes);
 
-/* Cross-device tensor copy. Same-device → cudaMemcpyAsync; peer-capable
- * cross-device → cudaMemcpyPeerAsync with event sync; non-peer → pinned
- * host bounce (per src→dst pair). Honors DS4_FORCE_HOST_BOUNCE=1. */
+/* Cross-device tensor copy. Same-device uses the backend async copy;
+ * peer-capable cross-device copies use peer transport plus event ordering;
+ * non-peer copies use a pinned host bounce buffer per source/destination pair.
+ * Honors DS4_FORCE_HOST_BOUNCE=1. */
 int ds4_gpu_tensor_copy_xdev(ds4_gpu_tensor *dst,
                               const ds4_gpu_tensor *src,
                               uint64_t bytes);
@@ -198,7 +198,7 @@ int ds4_gpu_tensor_copy_xdev_ordered(ds4_gpu_tensor *dst,
 int ds4_gpu_tensor_wait_xdev(const ds4_gpu_tensor *src, int dst_tier);
 int ds4_gpu_tensor_wait_xdev_default(const ds4_gpu_tensor *src, int dst_tier);
 
-/* Cross-device float add used by CUDA tensor-parallel reductions.
+/* Cross-device float add used by accelerator tensor-parallel reductions.
  * See ds4_gpu.h for the full contract. */
 int ds4_gpu_add_xdev_tensor(ds4_gpu_tensor       *out,
                              const ds4_gpu_tensor *local,
@@ -209,12 +209,13 @@ int ds4_gpu_add_xdev_tensor(ds4_gpu_tensor       *out,
 /* Returns the device_id recorded on the tensor; -1 if untagged. */
 int ds4_gpu_tensor_device(const ds4_gpu_tensor *t);
 
-/* Set the current CUDA device by LOGICAL tier index (0..g_n_gpus-1).
+/* Set the current accelerator device by LOGICAL tier index (0..g_n_gpus-1).
  *
  * This is the canonical shim for per-layer device routing in the
  * multi-tier execution path. The caller passes a logical tier index;
  * the shim internally indexes g_gpu[tier].device_id and calls
- * cudaSetDevice. Returns 0 on success, nonzero on error or if the
+ * the backend's physical-device selector. Returns 0 on success, nonzero on
+ * error or if the
  * tier index is out of range.
  *
  * Wave-2 multi-GPU placement scaffolding adds this shim but does not
@@ -225,7 +226,7 @@ int ds4_gpu_set_current_device_fenced(int logical_tier);
 
 /* Register the mmap'd host model pointer for selective-cache lookups
  * WITHOUT triggering any device-side copy. This bypasses the
- * DS4_CUDA_COPY_MODEL environment-variable branch that
+ * backend whole-model-copy configuration that
  * ds4_gpu_set_model_map normally honors, which is essential for
  * multi-tier startup: we want only per-device selective tensor caches,
  * never the whole-model copy. Returns 1 on success, 0 on error. */
@@ -234,9 +235,9 @@ int ds4_gpu_register_model_map_no_copy(const void *model_map, uint64_t model_siz
 /* Strict per-device selective-cache lookup (no fallback).
  *
  * Returns 1 only if a covering entry exists whose device_id matches the
- * caller-supplied expected_device (a PHYSICAL CUDA device id). Otherwise
+ * caller-supplied expected_device (a PHYSICAL backend device ordinal). Otherwise
  * returns 0 — no host-pointer fallback, no different-device match. The
- * caller is expected to have cudaSetDevice'd to expected_device before
+ * caller is expected to have activated expected_device before
  * invoking; the returned pointer is valid to consume from that device's
  * kernel.
  *

@@ -1286,6 +1286,14 @@ __global__ static void moe_compact_position_half_rocm_kernel(
     packed_weights[packed_pair] = weights[source_pair];
 }
 
+__device__ __forceinline__ static float moe_ordered_add_f32(
+        float lhs, float rhs) {
+    float result;
+    asm volatile("v_add_f32_e32 %0, %1, %2"
+                 : "=v"(result) : "v"(lhs), "v"(rhs));
+    return result;
+}
+
 __global__ static void moe_owned_slots_combine_fixed3_rocm_kernel(
         float *out,
         const float *home_slots,
@@ -1313,15 +1321,51 @@ __global__ static void moe_owned_slots_combine_fixed3_rocm_kernel(
             value[slot] = src[(uint64_t)slot * out_dim + col];
         }
     }
+    /* This backend is built with -ffast-math.  Explicit instructions retain
+     * the two original fixed-three sums without volatile/private scratch. */
     float first = 0.0f;
-    first = first + value[0];
-    first = first + value[1];
-    first = first + value[2];
+    first = moe_ordered_add_f32(first, value[0]);
+    first = moe_ordered_add_f32(first, value[1]);
+    first = moe_ordered_add_f32(first, value[2]);
     float second = 0.0f;
-    second = second + value[3];
-    second = second + value[4];
-    second = second + value[5];
-    out[col] = first + second;
+    second = moe_ordered_add_f32(second, value[3]);
+    second = moe_ordered_add_f32(second, value[4]);
+    second = moe_ordered_add_f32(second, value[5]);
+    out[col] = moe_ordered_add_f32(first, second);
+}
+
+__global__ static void moe_cache_assigned_slots_combine3_rocm_kernel(
+        float *out,
+        const float *home_slots,
+        const float *peer_slots,
+        const int32_t *selected,
+        uint32_t home_rank_mask,
+        uint32_t out_dim) {
+    const uint32_t col =
+        (uint32_t)((uint64_t)blockIdx.x * blockDim.x + threadIdx.x);
+    if (col >= out_dim) return;
+    float value[6];
+    uint32_t home_slot = 0;
+    uint32_t peer_slot = 0;
+#pragma unroll
+    for (uint32_t rank = 0; rank < 6u; rank++) {
+        const int on_home = (home_rank_mask & (1u << rank)) != 0;
+        const uint32_t slot = on_home ? home_slot++ : peer_slot++;
+        const float *source = on_home ? home_slots : peer_slots;
+        value[rank] = selected[rank] < 0
+            ? 0.0f : source[(uint64_t)slot * out_dim + col];
+    }
+    /* Preserve the legacy fixed-half reduction tree under -ffast-math
+     * without forcing the accumulators through private memory. */
+    float first = 0.0f;
+    first = moe_ordered_add_f32(first, value[0]);
+    first = moe_ordered_add_f32(first, value[1]);
+    first = moe_ordered_add_f32(first, value[2]);
+    float second = 0.0f;
+    second = moe_ordered_add_f32(second, value[3]);
+    second = moe_ordered_add_f32(second, value[4]);
+    second = moe_ordered_add_f32(second, value[5]);
+    out[col] = moe_ordered_add_f32(first, second);
 }
 
 __global__ static void moe_prefix_sorted_pairs_kernel(
@@ -1349,7 +1393,7 @@ __global__ static void moe_scatter_sorted_pairs_kernel(
     uint32_t pair = (uint32_t)((uint64_t)blockIdx.x * blockDim.x + threadIdx.x);
     if (pair >= pair_count) return;
     int32_t expert_i = selected[pair];
-    if (expert_i < 0) expert_i = 0;
+    if (expert_i < 0) return;
     if ((uint32_t)expert_i >= n_total_expert) return;
     uint32_t pos = atomicAdd(cursors + (uint32_t)expert_i, 1u);
     sorted_pairs[pos] = pair;
@@ -1368,7 +1412,7 @@ __global__ static void moe_scatter_sorted_pairs_deterministic_kernel(
     uint32_t pos = offsets[expert];
     for (uint32_t pair = 0; pair < pair_count; pair++) {
         int32_t expert_i = selected[pair];
-        if (expert_i < 0) expert_i = 0;
+        if (expert_i < 0) continue;
         if ((uint32_t)expert_i == expert) sorted_pairs[pos++] = pair;
     }
 }
@@ -3172,9 +3216,45 @@ __global__ static void moe_down_sum3_qwarp32_ptrs_decode_kernel(
             acc += dev_dot_q2_K_q8_K_block(wr + b, xq + b);
         }
         acc = quarter_warp_sum_f32(acc, lane);
-        if (lane == 0) total += acc;
+        if (lane == 0) total = moe_ordered_add_f32(total, acc);
     }
     if (lane == 0) out[row] = total;
+}
+
+/* Cache-aware decode reorders three original ranks onto each tier.  Emit the
+ * three weighted expert contributions separately so the home tier can later
+ * restore the exact six-rank reduction order. */
+__global__ static void moe_down_slots3_qwarp32_ptrs_decode_kernel(
+        float *slots_out,
+        const char * const *down_slots,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    const uint32_t slot = blockIdx.y;
+    if (row >= out_dim || slot >= 3u) return;
+    float acc = 0.0f;
+    const int32_t compact_i = selected[slot];
+    if (compact_i >= 0) {
+        const char *down_base = down_slots[(uint32_t)compact_i];
+        if (down_base) {
+            const cuda_block_q2_K *wr =
+                (const cuda_block_q2_K *)(down_base +
+                    (uint64_t)row * down_row_bytes);
+            const cuda_block_q8_K *xq =
+                midq + (uint64_t)slot * midq_blocks;
+            for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+                acc += dev_dot_q2_K_q8_K_block(wr + b, xq + b);
+            }
+            acc = quarter_warp_sum_f32(acc, lane);
+        }
+    }
+    if (lane == 0u) {
+        slots_out[(uint64_t)slot * out_dim + row] = acc;
+    }
 }
 
 /* GLM's routed-IQ2 layout uses IQ2_XXS for the down projection as well as
@@ -3232,6 +3312,7 @@ __global__ static void moe_down_iq2_sum_qwarp32_ptrs_batch_kernel(
     const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
     const uint32_t tok = blockIdx.y;
     if (row >= out_dim || tok >= n_tokens) return;
+    /* Assigned TP reconstructs this same fixed-half tree. */
     float total = 0.0f;
 #pragma unroll
     for (uint32_t slot = 0; slot < DS4_ROCM_N_EXPERT_USED; slot++) {
@@ -3250,9 +3331,44 @@ __global__ static void moe_down_iq2_sum_qwarp32_ptrs_batch_kernel(
             acc += dev_dot_iq2_xxs_q8_K_block(wr + b, xq + b);
         }
         acc = quarter_warp_sum_f32(acc, lane);
-        if (lane == 0u) total += acc;
+        if (lane == 0u) total = moe_ordered_add_f32(total, acc);
     }
-    if (lane == 0u) out[(uint64_t)tok * out_dim + row] = total;
+    if (lane == 0u) {
+        out[(uint64_t)tok * out_dim + row] = total;
+    }
+}
+
+__global__ static void moe_down_iq2_slots3_qwarp32_ptrs_decode_kernel(
+        float *slots_out,
+        const char * const *down_slots,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    const uint32_t slot = blockIdx.y;
+    if (row >= out_dim || slot >= 3u) return;
+    float acc = 0.0f;
+    const int32_t compact_i = selected[slot];
+    if (compact_i >= 0) {
+        const char *down = down_slots[(uint32_t)compact_i];
+        if (down) {
+            const cuda_block_iq2_xxs *wr =
+                (const cuda_block_iq2_xxs *)(down +
+                    (uint64_t)row * down_row_bytes);
+            const cuda_block_q8_K *xq =
+                midq + (uint64_t)slot * midq_blocks;
+            for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+                acc += dev_dot_iq2_xxs_q8_K_block(wr + b, xq + b);
+            }
+            acc = quarter_warp_sum_f32(acc, lane);
+        }
+    }
+    if (lane == 0u) {
+        slots_out[(uint64_t)slot * out_dim + row] = acc;
+    }
 }
 
 __global__ static void moe_down_q4K_sum6_qwarp32_kernel(
@@ -4738,6 +4854,52 @@ __global__ static void moe_down_q2K_sum_rows_w32_ptrs_batch_kernel(
     }
     acc = warp_sum_f32(acc);
     if (lane == 0u) out[(uint64_t)tok * out_dim + row] = acc;
+}
+
+__global__ static void moe_down_q2K_slots3_rows_w32_ptrs_decode_kernel(
+        float *slots_out,
+        const char * const *down_slots,
+        const float *mid,
+        const int32_t *selected,
+        uint32_t expert_mid_dim,
+        uint32_t out_dim,
+        uint64_t down_row_bytes) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t rows_per_block = blockDim.x >> 5u;
+    const uint32_t row = blockIdx.x * rows_per_block + wave;
+    const uint32_t slot = blockIdx.y;
+    if (row >= out_dim || slot >= 3u || rows_per_block == 0u) return;
+
+    float acc = 0.0f;
+    const int32_t compact_i = selected[slot];
+    if (compact_i >= 0) {
+        const char *down_base = down_slots[(uint32_t)compact_i];
+        if (down_base) {
+            const unsigned char *dr =
+                (const unsigned char *)down_base +
+                (uint64_t)row * down_row_bytes;
+            const float *mr = mid + (uint64_t)slot * expert_mid_dim;
+            const uint32_t nb = expert_mid_dim >> 8u;
+            for (uint32_t b = 0; b < nb; b++) {
+                const unsigned char *db = dr + (uint64_t)b * 84u;
+                float d, dmin;
+                q2_K_scale_broadcast_w32(db, &d, &dmin);
+                const uint64_t mbase = (uint64_t)b * 256u;
+#pragma unroll
+                for (uint32_t kk = 0; kk < 8u; kk++) {
+                    const uint32_t i = lane + (kk << 5u);
+                    acc += q2_K_dequant_256_scaled_w32(
+                               db, lane, kk, d, dmin) * mr[mbase + i];
+                }
+            }
+            acc = warp_sum_f32(acc);
+        }
+    }
+    if (lane == 0u) {
+        slots_out[(uint64_t)slot * out_dim + row] = acc;
+    }
 }
 
 template <uint32_t PAIR_TILE, bool OUT_F16=false>

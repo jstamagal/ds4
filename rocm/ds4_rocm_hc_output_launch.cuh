@@ -326,8 +326,8 @@ extern "C" int ds4_gpu_hc_expand_add_tensor(ds4_gpu_tensor *out_hc, const ds4_gp
         return 0;
     }
 
-    int previous_tier = -1;
-    if (!rocm_enter_tensor_tier(tier, &previous_tier)) return 0;
+    rocm_tensor_tier_scope tier_scope = {};
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
     const uint32_t n_tokens = (uint32_t)n_tokens64;
 #if DS4_ROCM_RDNA2
     if (n_hc == 4u && n_tokens <= 65535u) {
@@ -346,8 +346,8 @@ extern "C" int ds4_gpu_hc_expand_add_tensor(ds4_gpu_tensor *out_hc, const ds4_gp
                 n_tokens);
         const int ok = cuda_ok(cudaGetLastError(),
                                "hc_expand_add4_rdna2 launch");
-        rocm_leave_tensor_tier(previous_tier);
-        return ok;
+        const int restored = rocm_leave_tensor_tier(&tier_scope);
+        return ok && restored;
     }
 #endif
     const uint64_t n_elem = (uint64_t)n_tokens * n_hc * n_embd;
@@ -361,8 +361,8 @@ extern "C" int ds4_gpu_hc_expand_add_tensor(ds4_gpu_tensor *out_hc, const ds4_gp
             n_embd, n_hc, n_tokens,
             n_hc, (uint32_t)comb_stride, 1);
     const int ok = cuda_ok(cudaGetLastError(), "hc_expand_add launch");
-    rocm_leave_tensor_tier(previous_tier);
-    return ok;
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
 }
 extern "C" int ds4_gpu_hc_expand_split_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *block_out, const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc) {
     uint64_t n_tokens64 = 0, flat_bytes = 0, hc_bytes = 0, split_bytes = 0, mix_hc64 = 0;
@@ -520,10 +520,57 @@ extern "C" int ds4_gpu_shared_down_hc_expand_q8_0_tensor(
                                                     in_dim, out_dim,
                                                     shared_mid,
                                                     routed_out,
+                                                    NULL,
                                                     residual_hc,
                                                     split,
                                                     n_embd, n_hc,
                                                     "shared_down_hc_expand");
+}
+
+extern "C" int ds4_gpu_shared_down_hc_expand_add_q8_0_tensor(
+        ds4_gpu_tensor       *out_hc,
+        ds4_gpu_tensor       *shared_out,
+        const void             *model_map,
+        uint64_t                model_size,
+        uint64_t                weight_offset,
+        uint64_t                in_dim,
+        uint64_t                out_dim,
+        const ds4_gpu_tensor *shared_mid,
+        const ds4_gpu_tensor *routed_out,
+        const ds4_gpu_tensor *routed_add,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split,
+        uint32_t                n_embd,
+        uint32_t                n_hc) {
+    if (!out_hc || !shared_out || !shared_mid || !routed_out ||
+        !routed_add || !residual_hc || !split) {
+        return 0;
+    }
+    const int tier = rocm_tensor_tier(out_hc);
+    if (rocm_tensor_tier(shared_out) != tier ||
+        rocm_tensor_tier(shared_mid) != tier ||
+        rocm_tensor_tier(routed_out) != tier ||
+        rocm_tensor_tier(routed_add) != tier ||
+        rocm_tensor_tier(residual_hc) != tier ||
+        rocm_tensor_tier(split) != tier) {
+        return 0;
+    }
+    rocm_tensor_tier_scope tier_scope = {};
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
+    const int ok = cuda_matmul_q8_0_hc_expand_tensor_labeled(
+            out_hc, shared_out,
+            model_map, model_size,
+            weight_offset,
+            in_dim, out_dim,
+            shared_mid,
+            routed_out,
+            routed_add,
+            residual_hc,
+            split,
+            n_embd, n_hc,
+            "shared_down_hc_expand_add");
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_matmul_q8_0_hc_expand_tensor(
@@ -544,6 +591,7 @@ extern "C" int ds4_gpu_matmul_q8_0_hc_expand_tensor(
                                                     weight_offset,
                                                     in_dim, out_dim,
                                                     x,
+                                                    NULL,
                                                     NULL,
                                                     residual_hc,
                                                     split,
