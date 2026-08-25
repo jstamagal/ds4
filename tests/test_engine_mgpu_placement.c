@@ -159,6 +159,9 @@ int ds4_test_bind_model_file_for_map(
                                          int fd,
                                          const void *model_map,
                                          int (*bind)(int, const void *));
+int ds4_test_prefill_pipeline_placement_eligible(
+                                         const int *placement,
+                                         int embedding_tier);
 
 /* DS4_N_LAYER constant is private to ds4.c; for the test we use
  * the same value. (The packer header doesn't expose it.) */
@@ -343,6 +346,9 @@ static void test_forced_two_tier_no_spill(void) {
     }
     CHECK(saw_0 && saw_1, "both tiers used");
     CHECK(!saw_cpu, "no CPU spill for this budget");
+    CHECK(ds4_test_prefill_pipeline_placement_eligible(
+                  placement, placement[0]),
+          "real two-stage layer placement enables stage-major prefill");
 }
 
 static void test_cpu_spill(void) {
@@ -1044,6 +1050,9 @@ static void test_gpu_tp_cpu_moe_offload_planner_and_ranges(void) {
           "expert separation avoids whole-layer CPU spill");
     CHECK(non_home_entries == 0,
           "exact two-card TP places every persistent layer KV cache on tier 0");
+    CHECK(!ds4_test_prefill_pipeline_placement_eligible(
+                   placement, placement[0]),
+          "all-home-tier-0 placement skips the optional prefill pipeline");
 
 #ifdef DS4_ROCM_BUILD
     memset(placement, 0, sizeof(placement));
