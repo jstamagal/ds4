@@ -14,7 +14,8 @@ Supported backends:
 * **Metal**, the primary target, on Macs with 96 GB or more. Smaller machines
   can use SSD streaming.
 * **NVIDIA CUDA**, including multi-GPU systems and DGX Spark.
-* **ROCm** on Strix Halo systems such as the Framework Desktop.
+* **ROCm** on RDNA2 `gfx1030` cards, including Radeon Pro V620, and on
+  Strix Halo systems such as the Framework Desktop.
 
 This project would not exist without **llama.cpp and GGML**, make sure to read
 the acknowledgements section, a big thank you to Georgi Gerganov and all the
@@ -80,6 +81,8 @@ next sections.
   guide for contributors. **Read this before sending a pull request**.
 - [QA_BEFORE_RELEASES.md](QA_BEFORE_RELEASES.md): the complete release test
   matrix, including the remote Metal, CUDA, and ROCm machines.
+- [RDNA2.md](RDNA2.md): ROCm setup, device selection, and pending-validation
+  procedures for discrete RDNA2 / `gfx1030` cards.
 - [gguf-tools/README.md](gguf-tools/README.md): offline GGUF generation,
   imatrix collection, quantization tooling, and quality checks.
 - [gguf-tools/imatrix/README.md](gguf-tools/imatrix/README.md): how the
@@ -185,6 +188,7 @@ Then build:
 make                  # macOS Metal
 make cuda-spark       # Linux CUDA, DGX Spark / GB10
 make cuda-generic     # Linux CUDA, other local CUDA GPUs
+make rdna2            # Linux ROCm, RDNA2 / gfx1030 (for example V620)
 make strix-halo       # Linux ROCm, AMD Strix Halo
 make cpu              # CPU-only diagnostics build
 ```
@@ -308,10 +312,12 @@ directly comparable with the table above.
 
 The normal Metal path tries to make the model resident in GPU-addressable
 memory. This is the fastest path and should remain your default when the model
-fits. DwarfStar also has an **SSD streaming** capacity mode on Metal and for
-GLM 5.2 on ROCm. In this mode the non-routed model weights stay resident, while
-routed MoE experts are kept in an in-memory cache and loaded from the GGUF file
-on cache misses.
+fits. DwarfStar also has an **SSD streaming** capacity mode on supported Metal,
+CUDA, and ROCm graph paths. In this mode the non-routed model weights stay
+resident, while routed MoE experts are kept in an in-memory cache and loaded
+from the GGUF file on cache misses. For ROCm local tensor parallelism,
+`--ssd-streaming` is an explicitly supported dynamic expert source and is
+mutually exclusive with the locked-RAM `--cpu-moe-offload` source.
 
 Streaming is not as fast as fitting the full model in RAM. It still needs memory
 for non-routed weights, KV cache, graph scratch, activations, and the routed
@@ -333,19 +339,37 @@ more memory for context, set the routed expert cache explicitly:
 ./ds4 -m ./ds4flash.gguf --ssd-streaming --ssd-streaming-cache-experts 32GB
 ```
 
-The `32GB` value is a routed-expert memory budget, not a generic byte cache.
-DwarfStar first reserves headroom for the two full routed layers used by
-overlapped streaming prefill, then converts the remaining bytes to the number of
-dynamic cached experts that fit for the current GGUF. Explicit `NGB` budgets may
-also be capped after context/KV accounting so the backend working set stays out of
-the slow pressure zone. A plain number such as
-`--ssd-streaming-cache-experts 4000` is different: it means exactly 4000 dynamic
-expert slots, with no extra accounting. Non-routed weights, KV cache, graph
-scratch, and activations need additional memory. The automatic cache budget takes
-80% of the backend's recommended working set, subtracts non-routed weights, then
-applies the same routed-prefill headroom before sizing the dynamic cache. Leave
-the hot expert preload enabled for normal use; use `--ssd-streaming-cold` and
-`--ssd-streaming-preload-experts N` only for measurements.
+Outside local ROCm tensor parallelism, the `32GB` value is a routed-expert
+memory budget, not a generic byte cache. DwarfStar first reserves headroom for
+the two full routed layers used by overlapped streaming prefill, then converts
+the remaining bytes to the number of dynamic cached experts that fit for the
+current GGUF. Explicit `NGB` budgets may also be capped after context/KV
+accounting so the backend working set stays out of the slow pressure zone. The
+automatic cache budget takes 80% of the backend's recommended working set,
+subtracts non-routed weights, then applies the same routed-prefill headroom
+before sizing the dynamic cache.
+
+Local ROCm TP uses an explicit per-GPU-tier contract instead. A plain number
+such as `--ssd-streaming-cache-experts 4000` requests exactly 4000 persistent
+expert slots **on each GPU tier**. The engine adds the backend's 2 GiB transient
+workspace outside those slots; if the exact count or the minimum prefill working
+set cannot fit after graph, future-KV, and allocator safety reserves, startup
+fails instead of silently reducing the count. An `NGB` value is a cap on the
+**total dynamic-MoE allocation of each tier**, including that 2 GiB transient
+workspace. It is applied independently to every tier after the safety reserves,
+so free VRAM may lower the final allocation. Non-routed weights, KV cache, graph
+scratch, and the allocator reserve are outside the `NGB` cap. Any genuine
+post-expert surplus on a lower-half home tier may receive a disjoint Q8-to-F16
+acceleration cap of up to 4 GiB. Upper-half ROCm local-TP partner tiers use the
+native packed-Q8 TP kernels, so automatic sizing gives that optional allowance
+to expert slots instead. `DS4_ROCM_TP_PARTNER_Q8_F16_CACHE=1` restores the old
+symmetric partner allowance for a diagnostic A/B. Exact expert counts and
+explicit byte caps are preserved, and Q8 and expert caches cannot double-claim
+the same post-weight free VRAM.
+
+Leave the hot expert preload enabled for normal streaming backends; use
+`--ssd-streaming-cold` and `--ssd-streaming-preload-experts N` only where the
+selected backend reports support for those measurement controls.
 
 ### Practical SSD streaming examples
 
@@ -730,13 +754,14 @@ token-by-token prefill that exactly matches the single-machine arithmetic).
 The split graph is deterministic, but its changed floating-point reduction
 order is not generally byte-identical to single-machine execution.
 
-## Tensor Parallelism across CUDA GPUs
+## Tensor Parallelism across local GPUs
 
-On a single CUDA server, `--cuda-tensor-parallel` splits DeepSeek V4 Flash
-tensor and routed-expert work across an even number of GPUs. This is separate
-from the Mac-to-Mac mode above: it does not use `--role`, RDMA, or the
+On a single CUDA or ROCm server, `--gpu-tensor-parallel` splits DeepSeek V4
+Flash tensor and routed-expert work across an even number of GPUs. This is
+separate from the Mac-to-Mac mode above: it does not use `--role`, RDMA, or the
 distributed layer pipeline. GPU placement and memory budgets are selected with
-the normal `--gpu-devices` and `--gpu-vram` options.
+the normal `--gpu-devices` and `--gpu-vram` options. The older
+`--cuda-tensor-parallel` spelling remains a compatibility alias.
 
 The device order is significant. With `N` devices, the first `N/2` logical
 tiers are contiguous layer-pipeline homes and the second `N/2` tiers are their
@@ -764,7 +789,7 @@ This is the interactive-agent setup used on the eight-L40S server:
 ```sh
 MODEL=gguf/DeepSeek-V4-Flash-Q4KExperts-F16HC-F16Compressor-F16Indexer-Q8Attn-Q8Shared-Q8Out-chat-v2-imatrix-0731.gguf
 
-./ds4-agent --cuda --cuda-tensor-parallel \
+./ds4-agent --cuda --gpu-tensor-parallel \
   --gpu-vram auto \
   --gpu-devices 0,2,4,6,1,3,5,7 \
   --model "$MODEL" \
@@ -775,7 +800,7 @@ For serving, keep multiple KV sessions resident so decode rows can be grouped
 across requests. The tested host is configured for up to 16 resident sessions:
 
 ```sh
-./ds4-server --cuda --cuda-tensor-parallel \
+./ds4-server --cuda --gpu-tensor-parallel \
   --gpu-vram auto \
   --gpu-devices 0,2,4,6,1,3,5,7 \
   --model "$MODEL" \
@@ -790,7 +815,7 @@ cache and defaults to the native 0731 MXFP4 GGUF. Set `DS4_MODEL` to use the Q4
 file above instead. Reduce the session count or context size if the requested
 resident KV caches do not fit after model loading. CUDA TP, half-resident expert
 ownership, output sharding, pipelined prefill, and compatible grouped decode are
-selected by `--cuda-tensor-parallel`; no `DS4_CUDA_*` environment tuning is required.
+selected by `--gpu-tensor-parallel`; no `DS4_CUDA_*` environment tuning is required.
 Without an explicit `--prefill-chunk`, this mode uses 2048-token chunks so the
 tested 16-session, 100k-context layout retains enough VRAM for resident KV
 caches. An explicit `--prefill-chunk` remains an override for other topologies.
@@ -799,12 +824,55 @@ Any even card count that can hold the selected model and graph scratch is a
 valid topology. On this class of 48 GB card, the useful measured endpoints are
 Q2 on four cards (two pipeline stages) and Q4 on eight cards (four stages).
 For a four-card PIX-paired subset such as physical GPUs `0,1,4,5`, the ordered
-list is `0,4,1,5`. Two cards do not have enough memory for these Flash models.
+list is `0,4,1,5`. Two cards do not have enough memory for these Flash models
+in this fully VRAM-resident CUDA configuration.
+
+ROCm local TP supports systems such as two 32 GiB Radeon Pro V620s, where the
+complete model is larger than aggregate VRAM. Every launch must select exactly
+one explicit dynamic routed-expert source: locked RAM with
+`--cpu-moe-offload`, or file-backed cache misses with `--ssd-streaming`. The
+flags are mutually exclusive; passing both or neither is invalid.
+
+The exact two-V620 locked-RAM launch is:
+
+```sh
+HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+  --gpu-devices 0,1 --gpu-vram auto \
+  --gpu-tensor-parallel --cpu-moe-offload \
+  --model ./ds4flash.gguf --ctx 8192 -p "Hello"
+```
+
+The exact two-V620 SSD-backed launch is:
+
+```sh
+HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+  --gpu-devices 0,1 --gpu-vram auto \
+  --gpu-tensor-parallel --ssd-streaming \
+  --model ./ds4flash.gguf --ctx 8192 -p "Hello"
+```
+
+For this local ROCm TP path, `--ssd-streaming-cache-experts N` means exactly
+`N` persistent cache slots per V620, and `NGB` is an independent per-V620 cap
+on total expert cache plus workspace after graph/KV/allocator safety reserves;
+only post-expert surplus is assigned to Q8 acceleration.
+An exact count that cannot fit is rejected rather than reduced.
+
+Both sources cache selected expert weights in VRAM and run the routed MoE
+matrix kernels on the GPUs. The RAM source copies the dynamic routed-expert
+source into a locked arena; this does not mean every model allocation is locked
+or guarantee that the model mapping/file descriptor is closed. It requires
+enough free system RAM and an unlimited memlock limit. On a sudo-capable Linux
+shell, run `sudo prlimit --pid $$ --memlock=unlimited:unlimited`; a systemd
+service should use `LimitMEMLOCK=infinity`. The
+`DS4_CPU_MOE_ALLOW_UNLOCKED=1` override is an unsafe paging diagnostic, not an
+equivalent production configuration. The SSD source instead retains
+file-backed misses from the GGUF. See [RDNA2.md](RDNA2.md) for build, source
+selection, provisional measurements, and pending 262144-context validation.
 
 This mode currently requires DeepSeek V4 Flash and an even multi-GPU
 placement. GLM 5.2 instead uses normal layer placement across the selected
-CUDA devices. DGX Spark is a single-GPU target and must not be started with
-`--cuda-tensor-parallel`.
+GPU devices. DGX Spark is a single-GPU target and must not be started with
+`--gpu-tensor-parallel`.
 
 ## Reducing heat, power usage and fan noise
 
@@ -1545,7 +1613,7 @@ the placement order and must have the same number of entries as an explicit
 budget list. Placement reserves graph and KV memory for the requested context
 and refuses to start if model layers would spill to the CPU.
 
-Without `--cuda-tensor-parallel`, CUDA uses normal layer placement across the
+Without `--gpu-tensor-parallel`, CUDA uses normal layer placement across the
 listed devices. This is also the supported multi-GPU layout for GLM 5.2:
 
 ```sh
@@ -1555,7 +1623,30 @@ listed devices. This is also the supported multi-GPU layout for GLM 5.2:
 ```
 
 For the DeepSeek Flash tensor/expert-parallel layout, see
-"Tensor Parallelism across CUDA GPUs" above.
+"Tensor Parallelism across local GPUs" above.
+
+ROCm builds expose the graph backend as `--rocm`. Build for the exact AMD
+target, then select the HIP devices used by the process:
+
+```sh
+make rdna2                    # gfx1030 / RDNA2
+make strix-halo               # gfx1151 / Strix Halo
+make rocm ROCM_ARCH=gfx1030   # generic explicit-target form
+
+./ds4 --rocm --gpu-devices 0 -m /path/to/model.gguf -p "Hello"
+
+# Two V620s, with routed experts resident in CPU RAM and computed on the GPUs.
+HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+  --gpu-devices 0,1 --gpu-vram auto \
+  --gpu-tensor-parallel --cpu-moe-offload \
+  -m ./ds4flash.gguf -p "Hello"
+```
+
+An even ROCm device list uses paired tensor/expert parallelism for DeepSeek.
+Select exactly one dynamic routed-expert source explicitly:
+`--cpu-moe-offload` for locked RAM or `--ssd-streaming` for file-backed misses.
+They are mutually exclusive. See [RDNA2.md](RDNA2.md) for V620-specific setup
+and correctness checks.
 
 There is also a CPU reference/debug path:
 
@@ -1568,8 +1659,8 @@ make cpu
 
 Do not treat the CPU path as the production target. The CLI and `ds4-server`
 support the CPU backend for reference/debug use and share the same KV session
-and snapshot format as Metal and CUDA, but normal inference should use Metal or
-CUDA.
+and snapshot format as the GPU backends, but normal inference should use Metal,
+CUDA, or ROCm.
 
 ## Steering
 

@@ -488,9 +488,10 @@ a substitute for CUDA or Metal release testing.
 - Build:
   `make clean && make strix-halo`.
 - Require the ROCm build to complete without compiler warnings.
-- After MXFP4 or ROCm routed-MoE changes, run `make test-mxfp4-rocm`. Require
-  zero `failures` for both `mid` and `out` at 1, 3, 32, 128, and 512 tokens,
-  followed by `MXFP4 ROCm routed MoE: PASS`.
+- After MXFP4 or ROCm routed-MoE changes, run
+  `make test-mxfp4-rocm ROCM_ARCH=gfx1151`. Require
+  zero `failures` for both `mid` and `out` at 1, 2, 3, 4, 5, 32, 128, and 512
+  tokens, followed by `MXFP4 ROCm routed MoE: PASS`.
 - Use the q2 Flash imatrix GGUF for release smoke tests:
   `DeepSeek-V4-Flash-IQ2XXS-w2Q2K-AProjQ8-SExpQ8-OutQ8-chat-v2-imatrix-0731.gguf`.
 - Do not use the mixed q2-q4 or Q4 Flash GGUFs for routine Strix Halo QA yet.
@@ -533,6 +534,65 @@ a substitute for CUDA or Metal release testing.
   verification cycle must complete without a `glm mtp step failed` message.
 - Record startup memory/cache messages, prefill speed, generation speed, and
   whether the backend reports `ROCm backend initialized`.
+
+### RDNA2 / gfx1030
+
+On an RDNA2 release-test host, run the V620/W6800 path independently from the
+Strix Halo gate:
+
+- Build with `make clean && make rdna2`; require a warning-free gfx1030 build.
+- With exactly the intended pair visible, run
+  `HIP_VISIBLE_DEVICES=0,1 make test-rdna2 ROCM_ARCH=gfx1030`. Require every
+  subtest to pass, including explicit selection of devices 0 and 1, exact-two
+  cross-device transport, TP kernels, CPU-MoE caching, and the core ROCm suite.
+  A run with any third HIP-visible device does not satisfy this gate.
+- The core ROCm sub-suite is model-independent. Do not mistake it for the
+  release-model check: the 80+ GiB model must pass the two-card RAM and SSD
+  commands below rather than being opened by the generic single-GPU
+  `./ds4_test --all` default.
+- `--gpu-devices 0,1` is a required successful topology, not a rejection test.
+  Run a model smoke with each of the two valid dynamic routed-expert sources:
+
+  ```sh
+  HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+    --gpu-devices 0,1 --gpu-vram auto \
+    --gpu-tensor-parallel --cpu-moe-offload \
+    -m ./ds4flash.gguf --ctx 32768 --temp 0 --tokens 32 -p "Hello"
+
+  HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+    --gpu-devices 0,1 --gpu-vram auto \
+    --gpu-tensor-parallel --ssd-streaming \
+    -m ./ds4flash.gguf --ctx 32768 --temp 0 --tokens 32 -p "Hello"
+  ```
+
+  Exactly one source flag is required. `--cpu-moe-offload` selects the locked
+  RAM source; `--ssd-streaming` selects file-backed misses. They are mutually
+  exclusive. Verify that passing both and passing neither fail clearly.
+- Run a greedy model-backed correctness comparison for one-token decode and
+  multi-token prefill. Include prompt sizes 32 and 256 so the non-WMMA Q8,
+  indexer, and routed-MoE fallbacks execute.
+- The 262144-token gate is pending, not previously validated. Use an input that
+  tokenizes to at least 262144 tokens and run the exact frontier with both
+  sources; the RAM-source command is:
+
+  ```sh
+  HIP_VISIBLE_DEVICES=0,1 ./ds4-bench --rocm \
+    --gpu-devices 0,1 --gpu-vram auto \
+    --gpu-tensor-parallel --cpu-moe-offload \
+    -m ./ds4flash.gguf --prompt-file /path/to/at-least-262144-token.txt \
+    --ctx-start 262144 --ctx-max 262144 --gen-tokens 32 \
+    --csv /tmp/v620-ram-262144.csv
+  ```
+
+  Repeat with `--ssd-streaming` in place of `--cpu-moe-offload` and retain both
+  CSVs, startup memory reports, cache/miss reports, and generated text. Do not
+  claim 256K support until both complete successfully.
+- Record cold and warm decode/prefill throughput separately. The acceptance
+  target is at least 15 decode tokens/s. Historical exploratory results of
+  7.57 cold and 10.54--10.87 warm are provisional and fail that target; they
+  are not evidence of release, end-to-end, or 256K validation. Do not copy
+  Strix Halo numbers or its unified-memory/GTT configuration into the
+  discrete-RDNA2 result.
 
 ## 10. Distributed Inference
 

@@ -111,17 +111,17 @@ Use the normal Strix Halo target. It builds the standard binary names:
 make strix-halo -j"$(nproc)"
 ```
 
-`make rocm` is an alias for `make strix-halo`.
+The generic equivalent is `make rocm ROCM_ARCH=gfx1151`.
 
 After changes to the ROCm MXFP4 or routed-MoE kernels, run the standalone
 CPU-oracle regression:
 
 ```sh
-make test-mxfp4-rocm
+make test-mxfp4-rocm ROCM_ARCH=gfx1151
 ```
 
 This test does not require a full model GGUF. It covers resident decode and
-batched routed-MoE execution at 1, 3, 32, 128, and 512 tokens.
+batched routed-MoE execution at 1, 2, 3, 4, 5, 32, 128, and 512 tokens.
 
 ## 5. Use the right GGUF
 
@@ -144,3 +144,11 @@ Run it normally:
 ```
 
 The ROCm build uses the Strix Halo backend automatically.
+
+This guide describes the ordinary single-GPU Strix Halo configuration. ROCm
+local tensor parallelism has a separate dynamic routed-expert source contract:
+select exactly one of `--cpu-moe-offload` (locked RAM) or `--ssd-streaming`
+(file-backed misses). The flags are mutually exclusive. See
+[RDNA2.md](RDNA2.md) for the current exact-pair commands and pending long-context
+validation; do not infer that those discrete-GPU results have been validated on
+Strix Halo.
