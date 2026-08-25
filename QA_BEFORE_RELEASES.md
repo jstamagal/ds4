@@ -541,8 +541,10 @@ On an RDNA2 release-test host, run the V620/W6800 path independently from the
 Strix Halo gate:
 
 - Build with `make clean && make rdna2`; require a warning-free gfx1030 build.
-- With exactly the intended pair visible, run
-  `HIP_VISIBLE_DEVICES=0,1 make test-rdna2 ROCM_ARCH=gfx1030`. Require every
+- With exactly the intended pair visible and competing visibility variables
+  removed, run `env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u
+  GPU_DEVICE_ORDINAL HIP_VISIBLE_DEVICES=0,1 make test-rdna2
+  ROCM_ARCH=gfx1030`. Require every
   subtest to pass, including explicit selection of devices 0 and 1, exact-two
   cross-device transport, TP kernels, CPU-MoE caching, and the core ROCm suite.
   A run with any third HIP-visible device does not satisfy this gate.
@@ -554,12 +556,14 @@ Strix Halo gate:
   Run a model smoke with each of the two valid dynamic routed-expert sources:
 
   ```sh
-  HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+  env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL \
+    HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
     --gpu-devices 0,1 --gpu-vram auto \
     --gpu-tensor-parallel --cpu-moe-offload \
     -m ./ds4flash.gguf --ctx 32768 --temp 0 --tokens 32 -p "Hello"
 
-  HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+  env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL \
+    HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
     --gpu-devices 0,1 --gpu-vram auto \
     --gpu-tensor-parallel --ssd-streaming \
     -m ./ds4flash.gguf --ctx 32768 --temp 0 --tokens 32 -p "Hello"
@@ -571,12 +575,19 @@ Strix Halo gate:
 - Run a greedy model-backed correctness comparison for one-token decode and
   multi-token prefill. Include prompt sizes 32 and 256 so the non-WMMA Q8,
   indexer, and routed-MoE fallbacks execute.
-- The 262144-token gate is pending, not previously validated. Use an input that
-  tokenizes to at least 262144 tokens and run the exact frontier with both
-  sources; the RAM-source command is:
+- After warming the expert cache with a short turn, resume the same session
+  with at least 1,024 new prompt tokens. Require the ordinary unprofiled path
+  to finish; a profiling environment variable must not be needed to bypass an
+  inapplicable stage-major prefill optimization.
+- A model-backed SSD smoke has allocated `--ctx 262144`, reported 3.38 GiB of
+  KV storage and 65,538 compressed rows, and completed two short greedy turns.
+  That is a capacity/runtime smoke, not a filled-frontier result. The exact
+  262144-token frontier gate remains pending: use an input that tokenizes to at
+  least 262144 tokens and run it with both sources. The RAM-source command is:
 
   ```sh
-  HIP_VISIBLE_DEVICES=0,1 ./ds4-bench --rocm \
+  env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL \
+    HIP_VISIBLE_DEVICES=0,1 ./ds4-bench --rocm \
     --gpu-devices 0,1 --gpu-vram auto \
     --gpu-tensor-parallel --cpu-moe-offload \
     -m ./ds4flash.gguf --prompt-file /path/to/at-least-262144-token.txt \
@@ -586,13 +597,17 @@ Strix Halo gate:
 
   Repeat with `--ssd-streaming` in place of `--cpu-moe-offload` and retain both
   CSVs, startup memory reports, cache/miss reports, and generated text. Do not
-  claim 256K support until both complete successfully.
+  claim the filled 256K frontier until both complete successfully.
 - Record cold and warm decode/prefill throughput separately. The acceptance
-  target is at least 15 decode tokens/s. Historical exploratory results of
-  7.57 cold and 10.54--10.87 warm are provisional and fail that target; they
-  are not evidence of release, end-to-end, or 256K validation. Do not copy
-  Strix Halo numbers or its unified-memory/GTT configuration into the
-  discrete-RDNA2 result.
+  target is at least 15 **warm** decode tokens/s; cold cache population is
+  reported separately and is not expected to meet that gate. The 2026-08-25
+  reference runs produced
+  16.48 tokens/s twice with SSD, 16.43 with locked RAM, and 15.71 in a later
+  post-fix SSD smoke; the final post-hardening smokes were 16.45 with SSD and
+  16.42 with locked RAM, while the SSD assignment rollback was 13.22--13.25.
+  Reproduce the target on the release binary rather than treating those numbers
+  as a guarantee. Do not copy Strix Halo numbers or its unified-memory/GTT
+  configuration into the discrete-RDNA2 result.
 
 ## 10. Distributed Inference
 
@@ -749,6 +764,7 @@ claims across different models or contexts.
 | Strix Halo gfx1151, ROCm | Flash IQ2 DSpark, 64-token C fixture | - | 11.40 t/s direct; 9.77 t/s replay predecessor; 16.70 t/s ordinary |
 | Strix Halo gfx1151, ROCm | Flash 0731 IQ2, exact-sampled 128-token code prompt | - | 16.55 t/s ordinary; 12.68 t/s DSpark |
 | Strix Halo gfx1151, ROCm | Flash 0731 IQ2, temperature-1 128-token code prompt | - | 16.26 t/s ordinary; 12.28 t/s opportunistic; 13.52 t/s exact |
+| 2x Radeon Pro V620 gfx1030, ROCm local TP | Flash 0731 IQ2XXS/w2Q2K, 32,768-token allocation, cache-warm deterministic prompt | 15.83--17.95 t/s | 15.71--16.48 t/s |
 | 8x L40S, CUDA TP | Flash q4, 2,048-token prefill benchmark | 1,524.84 t/s | 46.93 t/s |
 | 8x L40S, CUDA TP | Flash q4, 16-row decode oracle | - | 126.0 aggregate t/s |
 

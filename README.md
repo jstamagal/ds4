@@ -836,7 +836,8 @@ flags are mutually exclusive; passing both or neither is invalid.
 The exact two-V620 locked-RAM launch is:
 
 ```sh
-HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL \
+  HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
   --gpu-devices 0,1 --gpu-vram auto \
   --gpu-tensor-parallel --cpu-moe-offload \
   --model ./ds4flash.gguf --ctx 8192 -p "Hello"
@@ -845,7 +846,8 @@ HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
 The exact two-V620 SSD-backed launch is:
 
 ```sh
-HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL \
+  HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
   --gpu-devices 0,1 --gpu-vram auto \
   --gpu-tensor-parallel --ssd-streaming \
   --model ./ds4flash.gguf --ctx 8192 -p "Hello"
@@ -867,7 +869,8 @@ service should use `LimitMEMLOCK=infinity`. The
 `DS4_CPU_MOE_ALLOW_UNLOCKED=1` override is an unsafe paging diagnostic, not an
 equivalent production configuration. The SSD source instead retains
 file-backed misses from the GGUF. See [RDNA2.md](RDNA2.md) for build, source
-selection, provisional measurements, and pending 262144-context validation.
+selection, measured two-V620 RAM/SSD results, the 262144-capacity runtime
+smoke, and the still-pending filled-frontier validation.
 
 This mode currently requires DeepSeek V4 Flash and an even multi-GPU
 placement. GLM 5.2 instead uses normal layer placement across the selected
@@ -1636,13 +1639,15 @@ make rocm ROCM_ARCH=gfx1030   # generic explicit-target form
 ./ds4 --rocm --gpu-devices 0 -m /path/to/model.gguf -p "Hello"
 
 # Two V620s, with routed experts resident in CPU RAM and computed on the GPUs.
-HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
+env -u ROCR_VISIBLE_DEVICES -u CUDA_VISIBLE_DEVICES -u GPU_DEVICE_ORDINAL \
+  HIP_VISIBLE_DEVICES=0,1 ./ds4 --rocm \
   --gpu-devices 0,1 --gpu-vram auto \
   --gpu-tensor-parallel --cpu-moe-offload \
   -m ./ds4flash.gguf -p "Hello"
 ```
 
-An even ROCm device list uses paired tensor/expert parallelism for DeepSeek.
+With `--gpu-tensor-parallel`, an even ROCm device list uses paired
+tensor/expert parallelism for DeepSeek.
 Select exactly one dynamic routed-expert source explicitly:
 `--cpu-moe-offload` for locked RAM or `--ssd-streaming` for file-backed misses.
 They are mutually exclusive. See [RDNA2.md](RDNA2.md) for V620-specific setup
