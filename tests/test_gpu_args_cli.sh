@@ -33,8 +33,13 @@ assert_not_grep() {
 # Binaries to check
 BINS=(./ds4 ./ds4-server ./ds4-bench ./ds4-agent)
 NAMES=(ds4 ds4-server ds4-bench ds4-agent)
+ROCM_BUILD=0
+if [ -x ./ds4 ]; then
+    ./ds4 --help > "$LOG" 2>&1 || true
+    if grep -q -- "--rocm" "$LOG"; then ROCM_BUILD=1; fi
+fi
 
-# 1: each binary's --help mentions both flags.
+# 1: each GPU-capable frontend advertises the canonical layout flags.
 for i in "${!BINS[@]}"; do
     name=${NAMES[$i]}; bin=${BINS[$i]}
     if [ ! -x "$bin" ]; then
@@ -44,7 +49,15 @@ for i in "${!BINS[@]}"; do
     "$bin" --help > "$LOG" 2>&1 || true
     assert_grep "$name --help mentions --gpu-vram" "gpu-vram" "$LOG"
     assert_grep "$name --help mentions --gpu-devices" "gpu-devices" "$LOG"
-    assert_grep "$name --help mentions --cuda-tensor-parallel" "cuda-tensor-parallel" "$LOG"
+    assert_grep "$name --help mentions --gpu-tensor-parallel" \
+        "gpu-tensor-parallel" "$LOG"
+    if [ "$ROCM_BUILD" -eq 1 ]; then
+        assert_grep "$name --help mentions --cpu-moe-offload" \
+            "cpu-moe-offload" "$LOG"
+    else
+        assert_not_grep "$name --help omits ROCm-only --cpu-moe-offload" \
+            "cpu-moe-offload" "$LOG"
+    fi
     if [ "$name" != "ds4-bench" ]; then
         "$bin" --help runtime > "$LOG" 2>&1 || true
         assert_grep "$name --help runtime mentions --mtp-exact-sampling" \
@@ -57,6 +70,48 @@ for i in "${!BINS[@]}"; do
         assert_not_grep "$name --help distributed omits old --tp spellings" "--tp-" "$LOG"
     fi
 done
+
+# Both the canonical spelling and the CUDA compatibility alias must reach each
+# frontend parser. ROCm additionally accepts explicit CPU-RAM expert offload.
+for i in "${!BINS[@]}"; do
+    name=${NAMES[$i]}; bin=${BINS[$i]}
+    [ -x "$bin" ] || continue
+    "$bin" --gpu-tensor-parallel --help > "$LOG" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ] && ! grep -q "unknown option" "$LOG"; then
+        ok "$name parses --gpu-tensor-parallel"
+    else
+        fail "$name rejected --gpu-tensor-parallel"
+    fi
+
+    "$bin" --cuda-tensor-parallel --help > "$LOG" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ] && ! grep -q "unknown option" "$LOG"; then
+        ok "$name parses --cuda-tensor-parallel compatibility alias"
+    else
+        fail "$name rejected --cuda-tensor-parallel compatibility alias"
+    fi
+
+    if [ "$ROCM_BUILD" -eq 1 ]; then
+        "$bin" --gpu-tensor-parallel --cpu-moe-offload --help > "$LOG" 2>&1
+        rc=$?
+        if [ $rc -eq 0 ] && ! grep -q "unknown option" "$LOG"; then
+            ok "$name parses --cpu-moe-offload"
+        else
+            fail "$name rejected --cpu-moe-offload"
+        fi
+    fi
+done
+
+# ds4-eval has backend selection but no GPU layout parser; its help must not
+# advertise the layout flags handled by the other frontends.
+if [ -x ./ds4-eval ]; then
+    ./ds4-eval --help > "$LOG" 2>&1 || true
+    assert_not_grep "ds4-eval --help omits unsupported --gpu-vram" \
+        "gpu-vram" "$LOG"
+    assert_not_grep "ds4-eval --help omits unsupported --gpu-devices" \
+        "gpu-devices" "$LOG"
+fi
 
 # 1b: exact DSpark sampling is parsed by every frontend that can run DSpark.
 for i in 0 1 3; do
@@ -135,16 +190,36 @@ for i in "${!BINS[@]}"; do
     fi
 done
 
-# 4: --cuda --help still works (the flag alone shouldn't break parsing).
-for i in "${!BINS[@]}"; do
-    name=${NAMES[$i]}; bin=${BINS[$i]}
+# 4: the advertised GPU backend flag and --backend name both parse.
+if [ "$ROCM_BUILD" -eq 1 ]; then
+    GPU_BACKEND_FLAG=--rocm
+    GPU_BACKEND_NAME=rocm
+else
+    GPU_BACKEND_FLAG=--cuda
+    GPU_BACKEND_NAME=cuda
+fi
+BACKEND_BINS=("${BINS[@]}" ./ds4-eval)
+BACKEND_NAMES=("${NAMES[@]}" ds4-eval)
+for i in "${!BACKEND_BINS[@]}"; do
+    name=${BACKEND_NAMES[$i]}; bin=${BACKEND_BINS[$i]}
     [ -x "$bin" ] || continue
-    "$bin" --cuda --help > "$LOG" 2>&1 || true
+    "$bin" "$GPU_BACKEND_FLAG" --help > "$LOG" 2>&1
+    rc=$?
     # Servers may print a usage banner; check help still surfaced.
-    if grep -qE "Usage:|usage:|--help" "$LOG"; then
-        ok "$name --cuda --help still prints help"
+    if [ $rc -eq 0 ] && grep -qE "Usage:|usage:|--help" "$LOG" &&
+       ! grep -qE "unknown option|invalid backend" "$LOG"; then
+        ok "$name $GPU_BACKEND_FLAG --help prints help"
     else
-        fail "$name --cuda --help did not print help text"
+        fail "$name $GPU_BACKEND_FLAG --help did not print help text"
+    fi
+
+    "$bin" --backend "$GPU_BACKEND_NAME" --help > "$LOG" 2>&1
+    rc=$?
+    if [ $rc -eq 0 ] && grep -qE "Usage:|usage:|--help" "$LOG" &&
+       ! grep -qE "unknown option|invalid backend" "$LOG"; then
+        ok "$name --backend $GPU_BACKEND_NAME --help prints help"
+    else
+        fail "$name --backend $GPU_BACKEND_NAME rejected advertised backend"
     fi
 done
 

@@ -11,6 +11,7 @@
  * instead of 75-second distributed probes.
  *
  * Usage: tests/bench_mxfp4_rocm [n_tokens] [iters]
+ *        tests/bench_mxfp4_rocm [n_tokens] [iters] tile8|tile4|row64|rgroup4
  */
 
 #include <fcntl.h>
@@ -43,7 +44,7 @@
 #endif
 #define CLAMP 7.0f
 
-typedef __attribute__((__may_alias__)) struct {
+typedef struct __attribute__((__may_alias__)) {
     uint8_t e;
     uint8_t qs[16];
 } block_mxfp4;
@@ -59,11 +60,13 @@ static double now_sec(void) {
 }
 
 static void fill_matrix(block_mxfp4 *m, uint32_t rows, uint32_t cols, uint32_t seed) {
-    /* Cheap deterministic fill: any nibble pattern exercises the same
-     * kernel cost; keep the e8m0 scale nonzero to avoid denormal edges. */
+    /* Any nibble pattern exercises the same kernel cost. Generate a varied
+     * 1 MiB seed window, then replicate it; walking the multi-GiB image with
+     * an LCG made this seconds-scale GPU benchmark spend minutes on setup. */
     uint64_t state = seed;
     const uint64_t blocks = (uint64_t)rows * (cols / QK_MXFP4);
-    for (uint64_t i = 0; i < blocks; i++) {
+    const uint64_t seed_blocks = blocks < 65536u ? blocks : 65536u;
+    for (uint64_t i = 0; i < seed_blocks; i++) {
         state = state * 6364136223846793005ull + 1442695040888963407ull;
         m[i].e = (uint8_t)(126u + (state >> 59u));
         for (uint32_t k = 0; k < 16u; k++) {
@@ -71,11 +74,31 @@ static void fill_matrix(block_mxfp4 *m, uint32_t rows, uint32_t cols, uint32_t s
             m[i].qs[k] = (uint8_t)(state >> 56u);
         }
     }
+    for (uint64_t filled = seed_blocks; filled < blocks;) {
+        const uint64_t copy = filled < blocks - filled ? filled : blocks - filled;
+        memcpy(m + filled, m, (size_t)copy * sizeof(*m));
+        filled += copy;
+    }
 }
 
 int main(int argc, char **argv) {
     const uint32_t n_tokens = argc > 1 ? (uint32_t)strtoul(argv[1], NULL, 10) : 4096u;
     const int iters = argc > 2 ? (int)strtol(argv[2], NULL, 10) : 6;
+    const char *variant = argc > 3 ? argv[3] : "default";
+    if (!strcmp(variant, "tile8")) {
+        setenv("DS4_ROCM_ENABLE_MXFP4_TILE4", "0", 1);
+    } else if (!strcmp(variant, "tile4")) {
+        setenv("DS4_ROCM_ENABLE_MXFP4_TILE4", "1", 1);
+    } else if (!strcmp(variant, "row64")) {
+        setenv("DS4_ROCM_ENABLE_MXFP4_ROW64", "1", 1);
+    } else if (!strcmp(variant, "rgroup4")) {
+        setenv("DS4_ROCM_MXFP4_DOWN_RGROUP", "4", 1);
+    } else if (strcmp(variant, "default")) {
+        fprintf(stderr,
+                "usage: %s [n_tokens] [iters] [tile8|tile4|row64|rgroup4]\n",
+                argv[0]);
+        return 2;
+    }
 
     const uint64_t gate_row_bytes = (MODEL_DIM / QK_MXFP4) * sizeof(block_mxfp4);
     const uint64_t gate_expert_bytes = FFN_DIM * gate_row_bytes;
@@ -89,8 +112,9 @@ int main(int argc, char **argv) {
     const uint64_t model_size = align_up_u64(down_offset + down_tensor_bytes, 4096u);
 
     fprintf(stderr,
-            "bench: tokens=%u iters=%d model=%.2f GiB (gate/up %.2f GiB each, down %.2f GiB)\n",
-            n_tokens, iters, (double)model_size / 1073741824.0,
+            "bench: variant=%s tokens=%u iters=%d model=%.2f GiB "
+            "(gate/up %.2f GiB each, down %.2f GiB)\n",
+            variant, n_tokens, iters, (double)model_size / 1073741824.0,
             (double)gate_tensor_bytes / 1073741824.0,
             (double)down_tensor_bytes / 1073741824.0);
 

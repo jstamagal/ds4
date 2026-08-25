@@ -50,6 +50,15 @@ static cudaEvent_t g_moe_decode_profile_events[DS4_ROCM_MOE_DECODE_PROFILE_EVENT
 static int g_moe_decode_profile_enabled = -1;
 static int g_moe_decode_profile_registered = 0;
 static int g_moe_decode_profile_events_ready = 0;
+static int g_moe_cpu_fixed3_down_enabled = -1;
+
+static int routed_moe_cpu_fixed3_down_enabled(void) {
+    if (g_moe_cpu_fixed3_down_enabled < 0) {
+        g_moe_cpu_fixed3_down_enabled =
+            getenv("DS4_ROCM_DISABLE_CPU_MOE_FIXED3_DOWN") == NULL ? 1 : 0;
+    }
+    return g_moe_cpu_fixed3_down_enabled;
+}
 
 static void routed_moe_decode_profile_print(void) {
     const ds4_rocm_moe_decode_profile_stats *p =
@@ -197,6 +206,7 @@ static int routed_moe_q2_float_down_launch(
         ds4_gpu_tensor *out,
         ds4_gpu_tensor *down,
         const ds4_gpu_tensor *mid,
+        const ds4_gpu_tensor *selected,
         const half *mid_h_hot,
         int hot_mid_f16,
         const char *down_w,
@@ -211,12 +221,14 @@ static int routed_moe_q2_float_down_launch(
         uint32_t out_dim,
         uint64_t down_expert_bytes,
         uint64_t down_row_bytes) {
-    if (!out || !down || !mid || !down_w || !counts || !offsets || !sorted_pairs ||
+    if (!out || !down || !mid || !selected || !down_w || !counts ||
+        !offsets || !sorted_pairs ||
         n_tokens == 0u || n_total_expert == 0u || n_total_expert > DS4_ROCM_MAX_N_EXPERT ||
         n_expert == 0u || n_expert > DS4_ROCM_N_EXPERT_USED ||
         (expert_mid_dim % CUDA_QK_K) != 0u || expert_mid_dim == 0u || out_dim == 0u ||
         !cuda_tensor_has_elems3(mid, n_tokens, n_expert, expert_mid_dim, sizeof(float)) ||
         !cuda_tensor_has_elems3(down, n_tokens, n_expert, out_dim, sizeof(float)) ||
+        !cuda_tensor_has_elems2(selected, n_tokens, n_expert, sizeof(int32_t)) ||
         !cuda_tensor_has_elems2(out, n_tokens, out_dim, sizeof(float))) {
         return 0;
     }
@@ -237,7 +249,7 @@ static int routed_moe_q2_float_down_launch(
     uint32_t hot_count = 0u;
     uint32_t hot_max = 0u;
     const uint32_t hot_threshold = 8u;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
     const int use_wmma_hot = hot_experts_dev &&
         !g_quality_mode &&
         (expert_mid_dim % 16u) == 0u && (out_dim % 16u) == 0u;
@@ -297,7 +309,7 @@ static int routed_moe_q2_float_down_launch(
         return 0;
     }
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
     if (use_wmma_hot && hot_count != 0u) {
         constexpr uint32_t bm = 16u, bn = 16u, bk = 16u;
         const int no_n2 = 0;
@@ -426,14 +438,20 @@ static int routed_moe_q2_float_down_launch(
     const uint64_t n = (uint64_t)n_tokens * out_dim;
     if (use_f16_down && (out_dim & 1u) == 0u) {
         const uint64_t n2 = (uint64_t)n_tokens * (out_dim >> 1u);
-        moe_sum_f16x2_kernel<<<(n2 + 255u) / 256u, 256>>>(
-                (float *)out->ptr, down_h, out_dim, n_expert, n_tokens);
+        moe_sum_selected_f16x2_kernel<<<(n2 + 255u) / 256u, 256>>>(
+                (float *)out->ptr, down_h,
+                (const int32_t *)selected->ptr,
+                out_dim, n_expert, n_tokens);
     } else if (use_f16_down) {
-        moe_sum_f16_kernel<<<(n + 255u) / 256u, 256>>>(
-                (float *)out->ptr, down_h, out_dim, n_expert, n_tokens);
+        moe_sum_selected_f16_kernel<<<(n + 255u) / 256u, 256>>>(
+                (float *)out->ptr, down_h,
+                (const int32_t *)selected->ptr,
+                out_dim, n_expert, n_tokens);
     } else {
-        moe_sum_kernel<<<(n + 255u) / 256u, 256>>>(
-                (float *)out->ptr, (const float *)down->ptr, out_dim, n_expert, n_tokens);
+        moe_sum_selected_kernel<<<(n + 255u) / 256u, 256>>>(
+                (float *)out->ptr, (const float *)down->ptr,
+                (const int32_t *)selected->ptr,
+                out_dim, n_expert, n_tokens);
     }
     return cuda_ok(cudaGetLastError(), "routed_moe iq2/q2 float-down sum launch");
 }
@@ -571,6 +589,20 @@ static int routed_moe_launch(
         return 0;
     }
     const uint32_t pair_count = (uint32_t)pair_count64;
+    const uint32_t decode_xq_blocks = expert_in_dim / CUDA_QK_K;
+    const uint32_t decode_midq_blocks = expert_mid_dim / CUDA_QK_K;
+    const uint64_t decode_xq_bytes =
+        (uint64_t)decode_xq_blocks * sizeof(cuda_block_q8_K);
+    const uint64_t decode_midq_bytes =
+        (uint64_t)n_expert * decode_midq_blocks * sizeof(cuda_block_q8_K);
+    /* Only request persistent-slot descriptors when every subsequent decode
+     * branch has a pointer-addressed twin.  Q2_K has both Q8_K and float-row
+     * twins; IQ2_XXS needs the Q8_K scratch path and otherwise retains the
+     * established contiguous fallback. */
+    const int cpu_slot_ptrs_supported = n_tokens == 1u &&
+        (q2k_path ||
+         (iq2_gate_path && down->bytes >= decode_xq_bytes &&
+          gate->bytes >= decode_midq_bytes));
     const ds4_gpu_tensor *selected_exec = selected;
     const char *gate_w = NULL;
     const char *up_w = NULL;
@@ -588,7 +620,43 @@ static int routed_moe_launch(
     uint32_t stream_batch_unique = 0;
     uint32_t stream_batch_resident_count = 0;
     uint32_t stream_batch_missing_count = 0;
+    uint32_t cpu_compact_experts = 0;
+    const ds4_gpu_tensor *weights_exec = weights;
+    int cache_assigned_slots = 0;
+    const int cpu_compact_state = rocm_cpu_moe_prepare_exec(
+            model_map,
+            layer_index,
+            gate_offset,
+            up_offset,
+            down_offset,
+            gate_expert_bytes,
+            down_expert_bytes,
+            selected,
+            weights,
+            n_tokens,
+            n_expert,
+            cpu_slot_ptrs_supported,
+            &selected_exec,
+            &weights_exec,
+            &gate_w,
+            &up_w,
+            &down_w,
+            &gate_slot_ptrs,
+            &up_slot_ptrs,
+            &down_slot_ptrs,
+            &cpu_compact_experts,
+            &cache_assigned_slots);
+    if (cpu_compact_state < 0 ||
+        (cpu_compact_state > 0 && cpu_compact_experts == 0u)) {
+        return 0;
+    }
+    weights = weights_exec;
+    const int cpu_compact_selected = cpu_compact_state > 0;
+    const int cpu_slot_selected =
+        cpu_compact_selected && gate_slot_ptrs && up_slot_ptrs &&
+        down_slot_ptrs;
     const int stream_full_layer =
+        !cpu_compact_selected &&
         (n_tokens > 1u || force_resident) &&
         cuda_stream_layer_expert_cache_apply(model_map,
                                              layer_index,
@@ -602,6 +670,7 @@ static int routed_moe_launch(
                                              &up_w,
                                              &down_w);
     const int full_table_cached =
+        !cpu_compact_selected &&
         !stream_full_layer &&
         routed_moe_full_table_is_cached(model_map,
                                         gate_offset,
@@ -610,6 +679,7 @@ static int routed_moe_launch(
                                         gate_bytes,
                                         down_bytes);
     const int batch_stream_split_selected =
+        !cpu_compact_selected &&
         !stream_full_layer &&
         !full_table_cached &&
         n_tokens > 1u &&
@@ -636,6 +706,7 @@ static int routed_moe_launch(
                                                &stream_batch_missing_count,
                                                &stream_batch_unique);
     const int batch_stream_selected =
+        !cpu_compact_selected &&
         !stream_full_layer &&
         !full_table_cached &&
         !batch_stream_split_selected &&
@@ -660,6 +731,7 @@ static int routed_moe_launch(
                                            &down_slot_ptrs,
                                            &stream_batch_unique);
     const int split_selected =
+        !cpu_compact_selected &&
         !stream_full_layer &&
         n_tokens == 1u &&
         getenv("DS4_ROCM_DISABLE_STREAMING_SPLIT_SELECTED") == NULL &&
@@ -679,7 +751,7 @@ static int routed_moe_launch(
                                          &stream_resident_mask,
                                          &stream_missing_mask);
     const int compact_selected =
-        split_selected ||
+        cpu_compact_selected || split_selected ||
         (!stream_full_layer &&
         n_tokens == 1u &&
         cuda_stream_selected_apply(model_map,
@@ -725,7 +797,7 @@ static int routed_moe_launch(
             return 0;
         }
         if (!cuda_stream_batch_selected_wait_upload_ready()) return 0;
-    } else if (!gate_w || !up_w || !down_w) {
+    } else if (!cpu_slot_selected && (!gate_w || !up_w || !down_w)) {
         return 0;
     }
     if (compact_selected && !cuda_stream_selected_wait_upload_ready()) return 0;
@@ -786,16 +858,33 @@ static int routed_moe_launch(
             getenv("DS4_ROCM_ENABLE_MXFP4_TILE32") != NULL;
         /* Occupancy variants (bit-exact; see kernel comments): tile4 cuts
          * the staged-activation LDS to ~29 KiB (4 blocks/WGP), row64 runs
-         * 512 threads per block (2 blocks/WGP = 32 resident warps).  Both
-         * target the tile8 kernel's latency-bound profile.  Default off. */
+         * 512 threads per block (2 blocks/WGP = 32 resident warps). Navi21
+         * measurements favor tile4 from 256-token prefill onward; retain an
+         * explicit =0 rollback and keep other architectures opt-in. */
+        const char *mxfp4_tile4_env =
+            getenv("DS4_ROCM_ENABLE_MXFP4_TILE4");
+        const char *mxfp4_row64_env =
+            getenv("DS4_ROCM_ENABLE_MXFP4_ROW64");
+#if DS4_ROCM_GFX1030
+        const uint32_t mxfp4_row64_enabled =
+            cuda_env_present(mxfp4_row64_env);
+        const uint32_t mxfp4_tile4_enabled = mxfp4_tile4_env == NULL
+            ? n_tokens >= 256u && !mxfp4_row64_enabled
+            : cuda_env_present(mxfp4_tile4_env);
+#else
+        const uint32_t mxfp4_row64_enabled =
+            cuda_env_present(mxfp4_row64_env);
+        const uint32_t mxfp4_tile4_enabled =
+            cuda_env_present(mxfp4_tile4_env);
+#endif
         const uint32_t use_mxfp4_tile4 =
             mxfp4_path && use_expert_tiles && !use_mxfp4_tile32 && !use_mxfp4_ldsB &&
             n_tokens >= 4u &&
-            getenv("DS4_ROCM_ENABLE_MXFP4_TILE4") != NULL;
+            mxfp4_tile4_enabled;
         const uint32_t use_mxfp4_row64 =
             mxfp4_path && use_expert_tiles && !use_mxfp4_tile32 && !use_mxfp4_ldsB &&
             !use_mxfp4_tile4 && n_tokens >= 8u &&
-            getenv("DS4_ROCM_ENABLE_MXFP4_ROW64") != NULL;
+            mxfp4_row64_enabled;
         uint32_t down_row_groups = 1u;
         {
             const char *rge = getenv("DS4_ROCM_MXFP4_DOWN_RGROUP");
@@ -948,6 +1037,11 @@ static int routed_moe_launch(
                 }
             }
             if (ok) ok = cuda_stream_batch_selected_mark_inflight();
+            if (cpu_compact_selected &&
+                !rocm_cpu_moe_mark_exec_inflight(
+                    rocm_tensor_tier(selected_exec))) {
+                ok = 0;
+            }
             return ok;
         }
         if (ok && use_sorted_pairs) {
@@ -1110,11 +1204,14 @@ static int routed_moe_launch(
         const uint32_t iq2_gate_hot_threshold = 8u;
         const uint32_t iq2_down_hot_threshold = 8u;
         uint32_t h_iq2_gate_hot[DS4_ROCM_MAX_N_EXPERT] = {0};
-        const uint32_t use_iq2_gate_wmma =
+        uint32_t use_iq2_gate_wmma = 0u;
+#if DS4_ROCM_HAVE_WMMA
+        use_iq2_gate_wmma =
             ok && iq2_gate_path && n_tokens > 1u && n_expert == 6u && !write_gate_up &&
             sorted_pairs && sorted_offsets && sorted_counts && tile_experts && iq2_gate_hot_dev && use_expert_tiles &&
             (expert_in_dim % 16u) == 0u && (expert_mid_dim % 16u) == 0u &&
             !g_quality_mode;
+#endif
         if (use_iq2_gate_wmma) {
             uint32_t h_counts[DS4_ROCM_MAX_N_EXPERT] = {0};
             if (!cuda_ok(cudaMemcpy(h_counts, sorted_counts, n_total_expert * sizeof(uint32_t), cudaMemcpyDeviceToHost),
@@ -1476,7 +1573,42 @@ static int routed_moe_launch(
                 }
             } else if (ok) {
                 dim3 qgrid((expert_mid_dim + 127u) / 128u, pair_count, 1);
-                if (q4k_path) {
+                if (cpu_slot_selected) {
+                    if (use_decode_lut_gate) {
+                        moe_gate_up_mid_decode_lut_qwarp32_ptrs_kernel<<<qgrid, 256>>>(
+                            (float *)gate->ptr,
+                            (float *)up->ptr,
+                            (float *)mid->ptr,
+                            gate_slot_ptrs,
+                            up_slot_ptrs,
+                            xq,
+                            (const int32_t *)selected_exec->ptr,
+                            (const float *)weights->ptr,
+                            gate_row_bytes,
+                            xq_blocks,
+                            expert_mid_dim,
+                            n_expert,
+                            write_gate_up,
+                            0xffffffffu,
+                            clamp);
+                    } else {
+                        moe_gate_up_mid_qwarp32_ptrs_kernel<<<qgrid, 256>>>(
+                            (float *)gate->ptr,
+                            (float *)up->ptr,
+                            (float *)mid->ptr,
+                            gate_slot_ptrs,
+                            up_slot_ptrs,
+                            xq,
+                            (const int32_t *)selected_exec->ptr,
+                            (const float *)weights->ptr,
+                            gate_row_bytes,
+                            xq_blocks,
+                            expert_mid_dim,
+                            n_expert,
+                            0xffffffffu,
+                            clamp);
+                    }
+                } else if (q4k_path) {
                     moe_gate_up_mid_decode_q4K_qwarp32_kernel<<<qgrid, 256>>>(
                         (float *)gate->ptr,
                         (float *)up->ptr,
@@ -1549,7 +1681,7 @@ static int routed_moe_launch(
                 }
             }
             ok = cuda_ok(cudaGetLastError(), "routed_moe gate/up launch");
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
             if (ok && use_iq2_gate_wmma && iq2_gate_hot_count != 0u) {
                 constexpr uint32_t bm = 16u, bn = 16u, bk = 16u;
                 const uint32_t wmma_mtiles = 4u;
@@ -1635,8 +1767,19 @@ static int routed_moe_launch(
         }
         int direct_iq2_down_done = 0;
         if (ok && iq2_iq2_path) {
-            dim3 dgrid((out_dim + 31u) / 32u, n_tokens, 1);
-            if (split_gateup_done) {
+            if (cache_assigned_slots) {
+                dim3 dgrid((out_dim + 31u) / 32u, 3u, 1u);
+                moe_down_iq2_slots3_qwarp32_ptrs_decode_kernel<<<
+                        dgrid, 256>>>(
+                        (float *)down->ptr,
+                        down_slot_ptrs,
+                        midq,
+                        (const int32_t *)selected_exec->ptr,
+                        down_row_bytes,
+                        midq_blocks,
+                        out_dim);
+            } else if (split_gateup_done || cpu_slot_selected) {
+                dim3 dgrid((out_dim + 31u) / 32u, n_tokens, 1);
                 moe_down_iq2_sum_qwarp32_ptrs_batch_kernel<<<dgrid, 256>>>(
                         (float *)out->ptr,
                         down_slot_ptrs,
@@ -1648,6 +1791,7 @@ static int routed_moe_launch(
                         n_expert,
                         n_tokens);
             } else {
+                dim3 dgrid((out_dim + 31u) / 32u, n_tokens, 1);
                 moe_down_iq2_sum_qwarp32_batch_kernel<<<dgrid, 256>>>(
                         (float *)out->ptr,
                         down_w,
@@ -1683,7 +1827,8 @@ static int routed_moe_launch(
                 /* The split pointer-table path writes the final token row. */
             } else if (use_iq2_q2_float_down) {
                 ok = routed_moe_q2_float_down_launch(
-                        out, down, mid, iq2_hot_mid_h, use_iq2_hot_f16_mid, down_w,
+                        out, down, mid, selected_exec, iq2_hot_mid_h,
+                        use_iq2_hot_f16_mid, down_w,
                         sorted_counts, sorted_offsets, sorted_pairs, tile_experts,
                         n_tokens, n_total_expert, n_expert, expert_mid_dim, out_dim,
                         down_expert_bytes, down_row_bytes);
@@ -1701,7 +1846,48 @@ static int routed_moe_launch(
             }
             if (use_direct_down_sum6) {
                 dim3 sgrid((out_dim + 31u) / 32u, 1, 1);
-                if (q4k_path) {
+                if (cpu_slot_selected) {
+                    /* Exact local TP decode owns three positions per card.
+                     * Set DS4_ROCM_DISABLE_CPU_MOE_FIXED3_DOWN to retain the
+                     * generic max-eight kernel for controlled A/B rollback. */
+                    const int use_cpu_moe_fixed3_down =
+                        n_tokens == 1u && n_expert == 3u &&
+                        routed_moe_cpu_fixed3_down_enabled();
+                    if (cache_assigned_slots) {
+                        dim3 slot_grid(
+                                (out_dim + 31u) / 32u, 3u, 1u);
+                        moe_down_slots3_qwarp32_ptrs_decode_kernel<<<
+                                slot_grid, 256>>>(
+                            (float *)down->ptr,
+                            down_slot_ptrs,
+                            midq,
+                            (const int32_t *)selected_exec->ptr,
+                            down_row_bytes,
+                            midq_blocks,
+                            out_dim);
+                    } else if (use_cpu_moe_fixed3_down) {
+                        moe_down_sum3_qwarp32_ptrs_decode_kernel<<<sgrid, 256>>>(
+                            (float *)out->ptr,
+                            down_slot_ptrs,
+                            midq,
+                            (const int32_t *)selected_exec->ptr,
+                            down_row_bytes,
+                            midq_blocks,
+                            out_dim);
+                    } else {
+                        dim3 ptr_grid((out_dim + 31u) / 32u, n_tokens, 1);
+                        moe_down_sum6_qwarp32_ptrs_batch_kernel<<<ptr_grid, 256>>>(
+                            (float *)out->ptr,
+                            down_slot_ptrs,
+                            midq,
+                            (const int32_t *)selected_exec->ptr,
+                            down_row_bytes,
+                            midq_blocks,
+                            out_dim,
+                            n_expert,
+                            n_tokens);
+                    }
+                } else if (q4k_path) {
                     moe_down_q4K_sum6_qwarp32_kernel<<<sgrid, 256>>>(
                         (float *)out->ptr,
                         down_w,
@@ -1898,10 +2084,25 @@ static int routed_moe_launch(
         if (ok && !direct_iq2_down_done && !use_atomic_down &&
             !use_direct_down_sum6 && !use_iq2_q2_float_down) {
             uint64_t n = (uint64_t)n_tokens * out_dim;
-            moe_sum_kernel<<<(n + 255) / 256, 256>>>((float *)out->ptr, (const float *)down->ptr, out_dim, n_expert, n_tokens);
+            if (cpu_compact_selected) {
+                moe_sum_selected_kernel<<<(n + 255u) / 256u, 256>>>(
+                        (float *)out->ptr,
+                        (const float *)down->ptr,
+                        (const int32_t *)selected_exec->ptr,
+                        out_dim, n_expert, n_tokens);
+            } else {
+                moe_sum_kernel<<<(n + 255u) / 256u, 256>>>(
+                        (float *)out->ptr, (const float *)down->ptr,
+                        out_dim, n_expert, n_tokens);
+            }
             ok = cuda_ok(cudaGetLastError(), "routed_moe sum launch");
         }
         if (ok && compact_selected) ok = cuda_stream_selected_mark_inflight();
+        if (cpu_compact_selected &&
+            !rocm_cpu_moe_mark_exec_inflight(
+                rocm_tensor_tier(selected_exec))) {
+            ok = 0;
+        }
         return ok;
     }
 
@@ -2007,6 +2208,11 @@ static int routed_moe_launch(
                          "routed_moe q2 streaming batch down launch");
         }
         if (ok) ok = cuda_stream_batch_selected_mark_inflight();
+        if (cpu_compact_selected &&
+            !rocm_cpu_moe_mark_exec_inflight(
+                rocm_tensor_tier(selected_exec))) {
+            ok = 0;
+        }
         return ok;
     }
 
@@ -2020,13 +2226,13 @@ static int routed_moe_launch(
         const uint64_t hot_down_bytes = (uint64_t)bucket_count * sizeof(uint32_t);
         const uint64_t f16_low_gate_bytes = (uint64_t)bucket_count * sizeof(uint32_t);
         const uint64_t f16_low_down_bytes = (uint64_t)bucket_count * sizeof(uint32_t);
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
         const int moe_wmma_hot = !g_quality_mode &&
                                  expert_in_dim % 16u == 0u &&
                                  expert_mid_dim % 16u == 0u &&
                                  out_dim % 16u == 0u;
 #else
-        const int moe_wmma_hot = 0;
+        int moe_wmma_hot = 0;
 #endif
         uint64_t f16_mid_bytes = 0;
         uint64_t f16_down_bytes = 0;
@@ -2140,7 +2346,7 @@ static int routed_moe_launch(
                 counts, offsets, sorted_pairs, 1u, scalar_max, expert_in_dim, expert_mid_dim,
                 gate_expert_bytes, gate_row_bytes, n_expert, clamp);
         if (!cuda_ok(cudaGetLastError(), "routed_moe q2 expert gate/up launch")) return 0;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
         if (moe_wmma_hot && wmma_f16_low_count != 0u) {
             constexpr uint32_t mt4 = 4u, bm = 16u, bn = 16u, bk = 16u;
             const dim3 block(32u * mt4, 1u, 1u);
@@ -2189,7 +2395,7 @@ static int routed_moe_launch(
                     down_expert_bytes, down_row_bytes, n_expert);
         }
         if (!cuda_ok(cudaGetLastError(), "routed_moe q2 expert down launch")) return 0;
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
         if (moe_wmma_hot && wmma_f16_low_count != 0u) {
             constexpr uint32_t mt4 = 4u, bm = 16u, bn = 16u, bk = 16u;
             const dim3 block(32u * mt4, 1u, 1u);
@@ -2229,18 +2435,49 @@ static int routed_moe_launch(
         if (moe_wmma_hot) {
             if ((out_dim & 1u) == 0u) {
                 const uint64_t n2 = n >> 1u;
-                moe_sum_f16x2_kernel<<<(n2 + 255u) / 256u, 256>>>(
-                        (float *)out->ptr, wmma_down_h, out_dim, n_expert, n_tokens);
+                if (cpu_compact_selected) {
+                    moe_sum_selected_f16x2_kernel<<<
+                            (n2 + 255u) / 256u, 256>>>(
+                            (float *)out->ptr, wmma_down_h,
+                            (const int32_t *)selected_exec->ptr,
+                            out_dim, n_expert, n_tokens);
+                } else {
+                    moe_sum_f16x2_kernel<<<(n2 + 255u) / 256u, 256>>>(
+                            (float *)out->ptr, wmma_down_h,
+                            out_dim, n_expert, n_tokens);
+                }
             } else {
-                moe_sum_f16_kernel<<<(n + 255u) / 256u, 256>>>(
-                        (float *)out->ptr, wmma_down_h, out_dim, n_expert, n_tokens);
+                if (cpu_compact_selected) {
+                    moe_sum_selected_f16_kernel<<<
+                            (n + 255u) / 256u, 256>>>(
+                            (float *)out->ptr, wmma_down_h,
+                            (const int32_t *)selected_exec->ptr,
+                            out_dim, n_expert, n_tokens);
+                } else {
+                    moe_sum_f16_kernel<<<(n + 255u) / 256u, 256>>>(
+                            (float *)out->ptr, wmma_down_h,
+                            out_dim, n_expert, n_tokens);
+                }
             }
         } else {
-            moe_sum_kernel<<<(n + 255u) / 256u, 256>>>(
-                    (float *)out->ptr, (const float *)down->ptr, out_dim, n_expert, n_tokens);
+            if (cpu_compact_selected) {
+                moe_sum_selected_kernel<<<(n + 255u) / 256u, 256>>>(
+                        (float *)out->ptr, (const float *)down->ptr,
+                        (const int32_t *)selected_exec->ptr,
+                        out_dim, n_expert, n_tokens);
+            } else {
+                moe_sum_kernel<<<(n + 255u) / 256u, 256>>>(
+                        (float *)out->ptr, (const float *)down->ptr,
+                        out_dim, n_expert, n_tokens);
+            }
         }
         ok = cuda_ok(cudaGetLastError(), "routed_moe q2 expert sum launch");
         if (ok && compact_selected) ok = cuda_stream_selected_mark_inflight();
+        if (cpu_compact_selected &&
+            !rocm_cpu_moe_mark_exec_inflight(
+                rocm_tensor_tier(selected_exec))) {
+            ok = 0;
+        }
         return ok;
     }
 
@@ -2366,22 +2603,42 @@ static int routed_moe_launch(
             ok_gateup = cuda_ok(cudaGetLastError(), "routed_moe q2 oldhip q8k gate input quantize launch");
             if (ok_gateup) {
                 dim3 gate_grid((expert_mid_dim + 255u) / 256u, pair_count, 1);
-                moe_gate_up_mid_q2K_decode_q8_qwarp32_kernel<<<gate_grid, 256u>>>(
-                        (float *)gate->ptr,
-                        (float *)up->ptr,
-                        (float *)mid->ptr,
-                        gate_w,
-                        up_w,
-                        xq_gate,
-                        (const int32_t *)selected_exec->ptr,
-                        (const float *)weights->ptr,
-                        gate_expert_bytes,
-                        gate_row_bytes,
-                        xq_blocks,
-                        expert_mid_dim,
-                        n_expert,
-                        (uint32_t)store_gate_up,
-                        clamp);
+                if (cpu_slot_selected) {
+                    moe_gate_up_mid_q2K_decode_q8_qwarp32_ptrs_kernel<<<
+                            gate_grid, 256u>>>(
+                            (float *)gate->ptr,
+                            (float *)up->ptr,
+                            (float *)mid->ptr,
+                            gate_slot_ptrs,
+                            up_slot_ptrs,
+                            xq_gate,
+                            (const int32_t *)selected_exec->ptr,
+                            (const float *)weights->ptr,
+                            gate_row_bytes,
+                            xq_blocks,
+                            expert_mid_dim,
+                            n_expert,
+                            (uint32_t)store_gate_up,
+                            clamp);
+                } else {
+                    moe_gate_up_mid_q2K_decode_q8_qwarp32_kernel<<<
+                            gate_grid, 256u>>>(
+                            (float *)gate->ptr,
+                            (float *)up->ptr,
+                            (float *)mid->ptr,
+                            gate_w,
+                            up_w,
+                            xq_gate,
+                            (const int32_t *)selected_exec->ptr,
+                            (const float *)weights->ptr,
+                            gate_expert_bytes,
+                            gate_row_bytes,
+                            xq_blocks,
+                            expert_mid_dim,
+                            n_expert,
+                            (uint32_t)store_gate_up,
+                            clamp);
+                }
                 ok_gateup = cuda_ok(cudaGetLastError(), "routed_moe q2 oldhip q8k gate/up launch");
             }
             if (decode_profile && ok_gateup) {
@@ -2389,6 +2646,48 @@ static int routed_moe_launch(
                 if (!routed_moe_decode_profile_record_event(
                         DS4_ROCM_MOE_DECODE_PROFILE_GATE_FULL_END,
                         "Q2 decode MoE profile gate/up end")) {
+                    return 0;
+                }
+            }
+        } else if (cpu_slot_selected) {
+            if (decode_profile &&
+                !routed_moe_decode_profile_record_event(
+                        DS4_ROCM_MOE_DECODE_PROFILE_GATE_FULL_START,
+                        "Q2 decode MoE profile gate/up start")) {
+                return 0;
+            }
+            dim3 gate_grid(
+                    (expert_mid_dim + gate_rows_per_block - 1u) /
+                        gate_rows_per_block,
+                    pair_count,
+                    1);
+            moe_gate_up_mid_q2K_rows_w32_ptrs_kernel<<<
+                    gate_grid, gate_threads>>>(
+                    (float *)gate->ptr,
+                    (float *)up->ptr,
+                    (float *)mid->ptr,
+                    gate_slot_ptrs,
+                    up_slot_ptrs,
+                    NULL,
+                    0u,
+                    (const float *)x->ptr,
+                    (const int32_t *)selected_exec->ptr,
+                    (const float *)weights->ptr,
+                    gate_row_bytes,
+                    expert_in_dim,
+                    expert_mid_dim,
+                    n_expert,
+                    0xffffffffu,
+                    clamp,
+                    store_gate_up);
+            ok_gateup = cuda_ok(
+                    cudaGetLastError(),
+                    "routed_moe q2 CPU-slot rows gate/up launch");
+            if (decode_profile && ok_gateup) {
+                decode_profile_rec.gate_full = 1;
+                if (!routed_moe_decode_profile_record_event(
+                            DS4_ROCM_MOE_DECODE_PROFILE_GATE_FULL_END,
+                            "Q2 decode MoE profile gate/up end")) {
                     return 0;
                 }
             }
@@ -2461,13 +2760,16 @@ static int routed_moe_launch(
         }
         if (!ok_gateup) return 0;
         int ok_decode_moe = 1;
+        const uint64_t cache_assigned_slot_bytes = cache_assigned_slots
+            ? 3ull * out_dim * sizeof(float) : 0u;
         const int q8k_down = !g_quality_mode && n_tokens == 1u &&
-            down->bytes >= midq_bytes;
+            down->bytes >= cache_assigned_slot_bytes + midq_bytes;
         if (decode_profile && q8k_down) {
             g_moe_decode_profile_stats.q8_down_calls++;
         }
         if (q8k_down) {
-            cuda_block_q8_K *midq = (cuda_block_q8_K *)down->ptr;
+            cuda_block_q8_K *midq = (cuda_block_q8_K *)(
+                (char *)down->ptr + cache_assigned_slot_bytes);
             dim3 midq_grid(midq_blocks, pair_count, 1);
             if (decode_profile &&
                 !routed_moe_decode_profile_record_event(
@@ -2492,7 +2794,35 @@ static int routed_moe_launch(
                             "Q2 decode MoE profile down start")) {
                     return 0;
                 }
-                if (split_selected) {
+                if (cpu_slot_selected) {
+                    if (cache_assigned_slots) {
+                        dim3 dgrid(
+                                (out_dim + 31u) / 32u, 3u, 1u);
+                        moe_down_slots3_qwarp32_ptrs_decode_kernel<<<
+                                dgrid, 256>>>(
+                                (float *)down->ptr,
+                                down_slot_ptrs,
+                                midq,
+                                (const int32_t *)selected_exec->ptr,
+                                down_row_bytes,
+                                midq_blocks,
+                                out_dim);
+                    } else {
+                        dim3 dgrid(
+                                (out_dim + 31u) / 32u, n_tokens, 1);
+                        moe_down_sum6_qwarp32_ptrs_batch_kernel<<<
+                                dgrid, 256>>>(
+                                (float *)out->ptr,
+                                down_slot_ptrs,
+                                midq,
+                                (const int32_t *)selected_exec->ptr,
+                                down_row_bytes,
+                                midq_blocks,
+                                out_dim,
+                                n_expert,
+                                n_tokens);
+                    }
+                } else if (split_selected) {
                     moe_down_sum6_qwarp32_ptrs_kernel<<<(out_dim + 31u) / 32u, 256>>>(
                             (float *)out->ptr,
                             down_slot_ptrs,
@@ -2524,14 +2854,27 @@ static int routed_moe_launch(
                 }
             }
         } else {
-            dim3 down_grid((out_dim + down_rows_per_block - 1u) / down_rows_per_block, n_tokens, 1);
+            dim3 down_grid(
+                    (out_dim + down_rows_per_block - 1u) /
+                        down_rows_per_block,
+                    cache_assigned_slots ? 3u : n_tokens, 1);
             if (decode_profile &&
                 !routed_moe_decode_profile_record_event(
                         DS4_ROCM_MOE_DECODE_PROFILE_DOWN_START,
                         "Q2 decode MoE profile down start")) {
                 return 0;
             }
-            if (split_selected) {
+            if (cache_assigned_slots) {
+                moe_down_q2K_slots3_rows_w32_ptrs_decode_kernel<<<
+                        down_grid, down_threads>>>(
+                        (float *)down->ptr,
+                        down_slot_ptrs,
+                        (const float *)mid->ptr,
+                        (const int32_t *)selected_exec->ptr,
+                        expert_mid_dim,
+                        out_dim,
+                        down_row_bytes);
+            } else if (cpu_slot_selected || split_selected) {
                 moe_down_q2K_sum_rows_w32_ptrs_batch_kernel<<<down_grid, down_threads>>>(
                         (float *)out->ptr,
                         down_slot_ptrs,
@@ -2571,6 +2914,11 @@ static int routed_moe_launch(
         if (ok_decode_moe && decode_profile) {
             ok_decode_moe =
                 routed_moe_decode_profile_collect(&decode_profile_rec);
+        }
+        if (cpu_compact_selected &&
+            !rocm_cpu_moe_mark_exec_inflight(
+                rocm_tensor_tier(selected_exec))) {
+            ok_decode_moe = 0;
         }
         return ok_decode_moe;
     }
@@ -2628,11 +2976,96 @@ static int routed_moe_launch(
     }
     if (ok) {
         uint64_t n = (uint64_t)n_tokens * out_dim;
-        moe_sum_kernel<<<(n + 255) / 256, 256>>>((float *)out->ptr, (const float *)down->ptr, out_dim, n_expert, n_tokens);
+        if (cpu_compact_selected) {
+            moe_sum_selected_kernel<<<(n + 255u) / 256u, 256>>>(
+                    (float *)out->ptr, (const float *)down->ptr,
+                    (const int32_t *)selected_exec->ptr,
+                    out_dim, n_expert, n_tokens);
+        } else {
+            moe_sum_kernel<<<(n + 255u) / 256u, 256>>>(
+                    (float *)out->ptr, (const float *)down->ptr,
+                    out_dim, n_expert, n_tokens);
+        }
         ok = cuda_ok(cudaGetLastError(), "routed_moe sum launch");
     }
     if (ok && compact_selected) ok = cuda_stream_selected_mark_inflight();
+    if (cpu_compact_selected &&
+        !rocm_cpu_moe_mark_exec_inflight(
+            rocm_tensor_tier(selected_exec))) {
+        ok = 0;
+    }
     return ok;
+}
+
+/* Test seam for the exact bucket builder used by both resident sorted-batch
+ * paths above.  Keeping the inputs and outputs as ordinary backend tensors
+ * lets the release test exercise the same kernels on every physical tier. */
+extern "C" int ds4_gpu_test_rocm_moe_sorted_pairs_tensor(
+        ds4_gpu_tensor *counts,
+        ds4_gpu_tensor *offsets,
+        ds4_gpu_tensor *cursors,
+        ds4_gpu_tensor *sorted_pairs,
+        const ds4_gpu_tensor *selected,
+        uint32_t pair_count,
+        uint32_t bucket_count) {
+    if (!counts || !offsets || !cursors || !sorted_pairs || !selected ||
+        pair_count == 0u || bucket_count == 0u ||
+        !cuda_tensor_has_bytes(
+            counts, (uint64_t)bucket_count * sizeof(uint32_t)) ||
+        !cuda_tensor_has_bytes(
+            offsets, (uint64_t)(bucket_count + 1u) * sizeof(uint32_t)) ||
+        !cuda_tensor_has_bytes(
+            cursors, (uint64_t)bucket_count * sizeof(uint32_t)) ||
+        !cuda_tensor_has_bytes(
+            sorted_pairs, (uint64_t)pair_count * sizeof(uint32_t)) ||
+        !cuda_tensor_has_bytes(
+            selected, (uint64_t)pair_count * sizeof(int32_t))) {
+        return 0;
+    }
+    const int tier = rocm_tensor_tier(selected);
+    if (rocm_tensor_tier(counts) != tier ||
+        rocm_tensor_tier(offsets) != tier ||
+        rocm_tensor_tier(cursors) != tier ||
+        rocm_tensor_tier(sorted_pairs) != tier) {
+        return 0;
+    }
+    rocm_tensor_tier_scope tier_scope = {};
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
+    int ok = cuda_ok(
+        cudaMemset(counts->ptr, 0,
+                   (uint64_t)bucket_count * sizeof(uint32_t)),
+        "test routed_moe sorted counts clear");
+    if (ok) {
+        moe_count_sorted_pairs_kernel<<<
+            (pair_count + 255u) / 256u, 256>>>(
+                (uint32_t *)counts->ptr,
+                (const int32_t *)selected->ptr,
+                pair_count,
+                bucket_count);
+        ok = cuda_ok(cudaGetLastError(),
+                     "test routed_moe sorted count launch");
+    }
+    if (ok) {
+        moe_prefix_sorted_pairs_kernel<<<1, 1>>>(
+            (uint32_t *)offsets->ptr,
+            (uint32_t *)cursors->ptr,
+            (const uint32_t *)counts->ptr,
+            bucket_count);
+        ok = cuda_ok(cudaGetLastError(),
+                     "test routed_moe sorted prefix launch");
+    }
+    if (ok) {
+        moe_scatter_sorted_pairs_deterministic_kernel<<<bucket_count, 1u>>>(
+            (uint32_t *)sorted_pairs->ptr,
+            (const uint32_t *)offsets->ptr,
+            (const int32_t *)selected->ptr,
+            pair_count,
+            bucket_count);
+        ok = cuda_ok(cudaGetLastError(),
+                     "test routed_moe sorted scatter launch");
+    }
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_routed_moe_one_tensor(ds4_gpu_tensor *out, ds4_gpu_tensor *gate, ds4_gpu_tensor *up, ds4_gpu_tensor *mid, ds4_gpu_tensor *down, const void *model_map, uint64_t model_size, uint64_t gate_offset, uint64_t up_offset, uint64_t down_offset, uint32_t gate_type, uint32_t down_type, uint64_t gate_expert_bytes, uint64_t gate_row_bytes, uint64_t down_expert_bytes, uint64_t down_row_bytes, uint32_t expert_in_dim, uint32_t expert_mid_dim, uint32_t out_dim, const ds4_gpu_tensor *selected, const ds4_gpu_tensor *weights, uint32_t n_total_expert, uint32_t n_expert, float clamp, const ds4_gpu_tensor *x, const ds4_gpu_tensor *add_in, uint32_t layer_index, bool force_resident) {
@@ -2659,4 +3092,212 @@ extern "C" int ds4_gpu_routed_moe_batch_tensor(ds4_gpu_tensor *out, ds4_gpu_tens
                              expert_in_dim, expert_mid_dim, out_dim,
                              selected, weights, n_total_expert, n_expert, clamp, x, layer_index, n_tokens,
                              force_resident);
+}
+
+extern "C" int ds4_gpu_routed_moe_batch_owned_tensor(
+        ds4_gpu_tensor *out,
+        ds4_gpu_tensor *gate,
+        ds4_gpu_tensor *up,
+        ds4_gpu_tensor *mid,
+        ds4_gpu_tensor *down,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint32_t gate_type,
+        uint32_t down_type,
+        uint64_t gate_expert_bytes,
+        uint64_t gate_row_bytes,
+        uint64_t down_expert_bytes,
+        uint64_t down_row_bytes,
+        uint32_t expert_in_dim,
+        uint32_t expert_mid_dim,
+        uint32_t out_dim,
+        ds4_gpu_tensor *selected,
+        ds4_gpu_tensor *weights,
+        uint32_t n_total_expert,
+        uint32_t n_expert,
+        uint32_t resident_expert_base,
+        uint32_t resident_expert_count,
+        float clamp,
+        const ds4_gpu_tensor *x,
+        uint32_t layer_index,
+        uint32_t n_tokens,
+        bool *mid_is_f16) {
+    if (mid_is_f16) *mid_is_f16 = false;
+    const uint64_t pairs = (uint64_t)n_tokens * n_expert;
+    if (!g_cpu_moe_offload_enabled || !out || !gate || !up || !mid ||
+        !down || !selected || !weights || !x ||
+        pairs == 0 || pairs > UINT32_MAX ||
+        !cuda_tensor_has_i32(selected, pairs) ||
+        !cuda_tensor_has_f32(weights, pairs) ||
+        resident_expert_count == 0 ||
+        resident_expert_base >= n_total_expert ||
+        resident_expert_count > n_total_expert - resident_expert_base) {
+        return 0;
+    }
+    /* CPU-resident weights have no permanent expert-ID owner.  Match the
+     * decode TP contract instead: each card evaluates three top-k positions
+     * from every row.  Packing to a separate row-major 3-column tensor avoids
+     * both the stale -1 slot reductions and cross-row races from in-place
+     * compaction.  The legacy base argument identifies which position half
+     * this call represents (home base=0, peer base>0). */
+    if (n_expert != 6u) {
+        return 0;
+    }
+    const uint32_t position_count = n_expert / 2u;
+    const uint32_t position_base =
+        resident_expert_base == 0u ? 0u : position_count;
+    const uint64_t packed_pairs =
+        (uint64_t)n_tokens * position_count;
+    const int tier = rocm_tensor_tier(out);
+    if (rocm_tensor_tier(gate) != tier ||
+        rocm_tensor_tier(up) != tier ||
+        rocm_tensor_tier(mid) != tier ||
+        rocm_tensor_tier(down) != tier ||
+        rocm_tensor_tier(selected) != tier ||
+        rocm_tensor_tier(weights) != tier ||
+        rocm_tensor_tier(x) != tier) {
+        return 0;
+    }
+
+    rocm_tensor_tier_scope tier_scope = {};
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
+    ds4_gpu_tensor packed_selected;
+    ds4_gpu_tensor packed_weights;
+    memset(&packed_selected, 0, sizeof(packed_selected));
+    memset(&packed_weights, 0, sizeof(packed_weights));
+    if (!rocm_cpu_moe_ensure_owned_pairs(
+                tier, packed_pairs, &packed_selected, &packed_weights)) {
+        (void)rocm_leave_tensor_tier(&tier_scope);
+        return 0;
+    }
+    moe_compact_position_half_rocm_kernel<<<
+            (packed_pairs + 255u) / 256u, 256>>>(
+            (int32_t *)packed_selected.ptr,
+            (float *)packed_weights.ptr,
+            (const int32_t *)selected->ptr,
+            (const float *)weights->ptr,
+            packed_pairs,
+            n_expert,
+            position_base,
+            position_count);
+    if (!cuda_ok(cudaGetLastError(),
+                 "CPU-offload MoE position-half pack")) {
+        (void)rocm_leave_tensor_tier(&tier_scope);
+        return 0;
+    }
+    const int ok = routed_moe_launch(
+            out, gate, up, mid, down, model_map, model_size,
+            gate_offset, up_offset, down_offset,
+            gate_type, down_type,
+            gate_expert_bytes, gate_row_bytes,
+            down_expert_bytes, down_row_bytes,
+            expert_in_dim, expert_mid_dim, out_dim,
+            &packed_selected, &packed_weights,
+            n_total_expert, position_count,
+            clamp, x, layer_index, n_tokens, false);
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
+}
+
+extern "C" int ds4_gpu_routed_moe_owned_slots_combine_rows_tensor(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *home_slots,
+        const ds4_gpu_tensor *peer_slots,
+        const ds4_gpu_tensor *selected,
+        uint32_t out_dim,
+        uint32_t expert_split,
+        uint32_t rows) {
+    if (!out || !home_slots || !peer_slots || !selected || out_dim == 0u ||
+        rows == 0u || rows > 65535u) {
+        return 0;
+    }
+    const uint64_t out_bytes = (uint64_t)rows * out_dim * sizeof(float);
+    const uint64_t slots_bytes =
+        (uint64_t)rows * 6u * out_dim * sizeof(float);
+    const uint64_t selected_bytes =
+        (uint64_t)rows * 6u * sizeof(int32_t);
+    if (!cuda_tensor_has_bytes(out, out_bytes) ||
+        !cuda_tensor_has_bytes(home_slots, slots_bytes) ||
+        !cuda_tensor_has_bytes(peer_slots, slots_bytes) ||
+        !cuda_tensor_has_bytes(selected, selected_bytes)) {
+        return 0;
+    }
+    const int tier = rocm_tensor_tier(out);
+    if (rocm_tensor_tier(home_slots) != tier ||
+        rocm_tensor_tier(peer_slots) != tier ||
+        rocm_tensor_tier(selected) != tier) {
+        return 0;
+    }
+
+    rocm_tensor_tier_scope tier_scope = {};
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
+    const dim3 grid((out_dim + 255u) / 256u, rows, 1u);
+    moe_owned_slots_combine_fixed3_rocm_kernel<<<grid, 256>>>(
+            (float *)out->ptr,
+            (const float *)home_slots->ptr,
+            (const float *)peer_slots->ptr,
+            (const int32_t *)selected->ptr,
+            out_dim,
+            expert_split);
+    const int ok = cuda_ok(cudaGetLastError(),
+                           "CPU-offload owned MoE slot rows combine");
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
+}
+
+extern "C" int ds4_gpu_routed_moe_owned_slots_combine_tensor(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *home_slots,
+        const ds4_gpu_tensor *peer_slots,
+        const ds4_gpu_tensor *selected,
+        uint32_t out_dim,
+        uint32_t expert_split) {
+    return ds4_gpu_routed_moe_owned_slots_combine_rows_tensor(
+            out, home_slots, peer_slots, selected, out_dim,
+            expert_split, 1u);
+}
+
+extern "C" int ds4_gpu_routed_moe_cache_assigned_combine_tensor(
+        ds4_gpu_tensor *out,
+        const ds4_gpu_tensor *home_slots,
+        const ds4_gpu_tensor *peer_slots,
+        const ds4_gpu_tensor *selected,
+        uint32_t home_rank_mask,
+        uint32_t out_dim) {
+    if (!out || !home_slots || !peer_slots || !selected || out_dim == 0u ||
+        (home_rank_mask & ~0x3fu) != 0u ||
+        rocm_cpu_moe_profile_mask_popcount(home_rank_mask) != 3u ||
+        !cuda_tensor_has_bytes(
+                out, (uint64_t)out_dim * sizeof(float)) ||
+        !cuda_tensor_has_bytes(
+                home_slots, 3ull * out_dim * sizeof(float)) ||
+        !cuda_tensor_has_bytes(
+                peer_slots, 3ull * out_dim * sizeof(float)) ||
+        !cuda_tensor_has_bytes(selected, 6u * sizeof(int32_t))) {
+        return 0;
+    }
+    const int tier = rocm_tensor_tier(out);
+    if (rocm_tensor_tier(home_slots) != tier ||
+        rocm_tensor_tier(peer_slots) != tier ||
+        rocm_tensor_tier(selected) != tier) {
+        return 0;
+    }
+    rocm_tensor_tier_scope tier_scope = {};
+    if (!rocm_enter_tensor_tier(tier, &tier_scope)) return 0;
+    moe_cache_assigned_slots_combine3_rocm_kernel<<<
+            (out_dim + 255u) / 256u, 256>>>(
+            (float *)out->ptr,
+            (const float *)home_slots->ptr,
+            (const float *)peer_slots->ptr,
+            (const int32_t *)selected->ptr,
+            home_rank_mask,
+            out_dim);
+    const int ok = cuda_ok(
+            cudaGetLastError(),
+            "cache-aware CPU-offload MoE exact slot combine");
+    const int restored = rocm_leave_tensor_tier(&tier_scope);
+    return ok && restored;
 }

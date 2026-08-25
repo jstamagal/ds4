@@ -3,7 +3,7 @@
 // Included from ds4_cuda.cu in the same translation unit so kernel helpers stay
 // private/static while we gradually split the custom ROCm backend into modules.
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
 #include <rocwmma/rocwmma.hpp>
 #endif
 
@@ -669,7 +669,7 @@ __global__ static void matmul_q8_0_f32_batch_sharedx_warp_rows_w32_toktile_kerne
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
 typedef _Float16 __attribute__((ext_vector_type(16))) ds4_q8_half16_t;
 typedef float    __attribute__((ext_vector_type(8)))  ds4_q8_float8_t;
 
@@ -999,6 +999,7 @@ __global__ static void matmul_q8_0_hc_expand_preq_rows_w32_kernel(
         float *out_hc,
         float *block_out,
         const float *block_add,
+        const float *block_add2,
         const float *residual_hc,
         const float *split,
         const unsigned char *w,
@@ -1011,6 +1012,7 @@ __global__ static void matmul_q8_0_hc_expand_preq_rows_w32_kernel(
         uint64_t blocks,
         uint32_t rows_per_block,
         int has_add,
+        int has_add2,
         int use_dp4a) {
     const uint64_t row = (uint64_t)blockIdx.x * rows_per_block + (threadIdx.x >> 5u);
     const uint32_t lane = threadIdx.x & 31u;
@@ -1031,7 +1033,11 @@ __global__ static void matmul_q8_0_hc_expand_preq_rows_w32_kernel(
         const uint32_t d = (uint32_t)row;
         block_out[d] = acc;
         float block_v = acc;
-        if (has_add) block_v += block_add[d];
+        if (has_add) {
+            float routed = block_add[d];
+            if (has_add2) routed = __fadd_rn(routed, block_add2[d]);
+            block_v = __fadd_rn(block_v, routed);
+        }
         const float *post = split + n_hc;
         const float *comb = split + 2u * n_hc;
         for (uint32_t dst_hc = 0; dst_hc < n_hc; dst_hc++) {
@@ -1048,6 +1054,7 @@ __global__ static void matmul_q8_0_hc_expand_f32_warp8_kernel(
         float *out_hc,
         float *block_out,
         const float *block_add,
+        const float *block_add2,
         const float *residual_hc,
         const float *split,
         const unsigned char *w,
@@ -1057,7 +1064,8 @@ __global__ static void matmul_q8_0_hc_expand_f32_warp8_kernel(
         uint32_t n_embd,
         uint32_t n_hc,
         uint64_t blocks,
-        int has_add) {
+        int has_add,
+        int has_add2) {
     const uint64_t row = (uint64_t)blockIdx.x * 8u + (threadIdx.x >> 5u);
     const uint32_t lane = threadIdx.x & 31u;
     if (row >= out_dim) return;
@@ -1077,7 +1085,11 @@ __global__ static void matmul_q8_0_hc_expand_f32_warp8_kernel(
         const uint32_t d = (uint32_t)row;
         block_out[d] = acc;
         float block_v = acc;
-        if (has_add) block_v += block_add[d];
+        if (has_add) {
+            float routed = block_add[d];
+            if (has_add2) routed = __fadd_rn(routed, block_add2[d]);
+            block_v = __fadd_rn(block_v, routed);
+        }
         const float *post = split + n_hc;
         const float *comb = split + 2u * n_hc;
         for (uint32_t dst_hc = 0; dst_hc < n_hc; dst_hc++) {
@@ -1096,6 +1108,7 @@ __global__ static void matmul_q8_0_hc_expand_f32_sharedx_warp_rows_w32_kernel(
         float *out_hc,
         float *block_out,
         const float *block_add,
+        const float *block_add2,
         const float *residual_hc,
         const float *split,
         const unsigned char *w,
@@ -1105,7 +1118,8 @@ __global__ static void matmul_q8_0_hc_expand_f32_sharedx_warp_rows_w32_kernel(
         uint64_t row_bytes,
         uint32_t n_embd,
         uint32_t n_hc,
-        int has_add) {
+        int has_add,
+        int has_add2) {
     extern __shared__ float shx[];
     const uint32_t tid = threadIdx.x;
     const uint32_t lane = tid & 31u;
@@ -1130,7 +1144,11 @@ __global__ static void matmul_q8_0_hc_expand_f32_sharedx_warp_rows_w32_kernel(
         const uint32_t d = (uint32_t)row;
         block_out[d] = acc;
         float block_v = acc;
-        if (has_add) block_v += block_add[d];
+        if (has_add) {
+            float routed = block_add[d];
+            if (has_add2) routed = __fadd_rn(routed, block_add2[d]);
+            block_v = __fadd_rn(block_v, routed);
+        }
         const float *post = split + n_hc;
         const float *comb = split + 2u * n_hc;
         for (uint32_t dst_hc = 0; dst_hc < n_hc; dst_hc++) {
@@ -1653,7 +1671,7 @@ __global__ static void grouped_q8_0_a_f32_batch_sharedx_chunked_strided_w32_kern
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
 template <int TILES_N=8, int BM=16, int BN=16, int BK=16>
 __global__ static void grouped_q8_0_a_f32_batch_wmma_onthefly_kernel(
         float *low,

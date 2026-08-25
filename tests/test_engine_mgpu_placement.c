@@ -57,12 +57,40 @@ int ds4_test_classify_multi_tier_with_ctx_cuda_tp(
                                            int placement_out[],
                                            int *out_multi_tier,
                                            int *out_n_entries);
+int ds4_test_classify_multi_tier_with_ctx_gpu_tp_cpu_moe(
+                                           const ds4_test_fake_tensor *tensors,
+                                           int n_tensors,
+                                           const ds4_gpu_config *cfg,
+                                           int placement_ctx_hint,
+                                           int placement_out[],
+                                           int *out_multi_tier,
+                                           int *out_n_entries);
+int ds4_test_classify_multi_tier_with_ctx_gpu_tp_ssd(
+                                           const ds4_test_fake_tensor *tensors,
+                                           int n_tensors,
+                                           const ds4_gpu_config *cfg,
+                                           int placement_ctx_hint,
+                                           int placement_out[],
+                                           int *out_multi_tier,
+                                           int *out_n_entries);
 void   ds4_test_seed_compress_ratios(void);
 void   ds4_test_clear_compress_ratios(void);
 size_t ds4_test_per_tier_graph_overhead_bytes(int placement_ctx_hint);
 size_t ds4_test_per_tier_graph_overhead_bytes_with_prefill(
                                          int placement_ctx_hint,
                                          uint32_t prefill_chunk);
+uint64_t ds4_test_dynamic_moe_graph_reserve_bytes(
+                                         int placement_ctx_hint,
+                                         uint32_t prefill_chunk,
+                                         int placement_session_count_hint,
+                                         bool share_session_prefill_workspace,
+                                         size_t *one_session_out,
+                                         size_t *shared_prefill_out);
+uint64_t ds4_test_dynamic_moe_available_after_reserves(
+                                         uint64_t physical_free,
+                                         uint64_t configured_budget,
+                                         uint64_t accounted_used,
+                                         uint64_t future_reserve);
 size_t ds4_test_compute_entry_bytes_sum(const ds4_test_fake_tensor *tensors,
                                          int n_tensors,
                                          int placement_ctx_hint);
@@ -71,6 +99,15 @@ size_t ds4_test_compute_entry_bytes_sum_with_prefill(
                                          int n_tensors,
                                          int placement_ctx_hint,
                                          uint32_t prefill_chunk);
+size_t ds4_test_compute_entry_bytes_sum_gpu_tp(
+                                         const ds4_test_fake_tensor *tensors,
+                                         int n_tensors,
+                                         int placement_ctx_hint,
+                                         bool cpu_moe_offload);
+int ds4_test_cpu_moe_tensor_is_cached(
+                                         const ds4_test_fake_tensor *tensors,
+                                         int n_tensors,
+                                         int tensor_index);
 uint32_t ds4_test_effective_prefill_chunk(bool cuda_tensor_parallel,
                                           uint32_t requested_chunk);
 uint32_t ds4_test_planner_prefill_cap(int prompt_len,
@@ -82,6 +119,49 @@ size_t ds4_test_compute_glm_entry_bytes_sum_with_sessions(
                                          int n_tensors,
                                          int placement_ctx_hint,
                                          int placement_session_count_hint);
+int ds4_test_dynamic_moe_cache_budget_for_tier(
+                                         uint64_t available_after_reserves,
+                                         uint64_t byte_cap,
+                                         uint32_t exact_experts,
+                                         uint64_t expert_bytes,
+                                         uint64_t *budget_out,
+                                         uint64_t *exact_required_out);
+int ds4_test_dynamic_moe_partition_budget_for_tier(
+                                         uint64_t available_after_fixed_reserves,
+                                         uint64_t byte_cap,
+                                         uint32_t exact_experts,
+                                         uint64_t expert_bytes,
+                                         uint64_t minimum_expert_budget,
+                                         uint64_t *expert_budget_out,
+                                         uint64_t *q8_f16_budget_out,
+                                         uint64_t *exact_required_out);
+int ds4_test_dynamic_moe_partition_budget_for_tier_policy(
+                                         uint64_t available_after_fixed_reserves,
+                                         uint64_t byte_cap,
+                                         uint32_t exact_experts,
+                                         uint64_t expert_bytes,
+                                         uint64_t minimum_expert_budget,
+                                         bool retain_q8_cache,
+                                         uint64_t *expert_budget_out,
+                                         uint64_t *q8_f16_budget_out,
+                                         uint64_t *exact_required_out);
+int ds4_test_dynamic_moe_tp_tier_retains_q8(
+                                         int n_gpus,
+                                         int tier,
+                                         bool retain_partner_q8);
+int ds4_test_dynamic_moe_tp_tier_retains_q8_for_contract(
+                                         int n_gpus,
+                                         int tier,
+                                         bool retain_partner_q8,
+                                         uint64_t byte_cap,
+                                         uint32_t exact_experts);
+int ds4_test_bind_model_file_for_map(
+                                         int fd,
+                                         const void *model_map,
+                                         int (*bind)(int, const void *));
+int ds4_test_prefill_pipeline_placement_eligible(
+                                         const int *placement,
+                                         int embedding_tier);
 
 /* DS4_N_LAYER constant is private to ds4.c; for the test we use
  * the same value. (The packer header doesn't expose it.) */
@@ -91,6 +171,8 @@ size_t ds4_test_compute_glm_entry_bytes_sum_with_sessions(
 
 static int g_failures = 0;
 static int g_checks = 0;
+static int g_bound_model_fd = -1;
+static const void *g_bound_model_map = NULL;
 
 #define CHECK(cond, msg) do { \
     g_checks++; \
@@ -264,6 +346,9 @@ static void test_forced_two_tier_no_spill(void) {
     }
     CHECK(saw_0 && saw_1, "both tiers used");
     CHECK(!saw_cpu, "no CPU spill for this budget");
+    CHECK(ds4_test_prefill_pipeline_placement_eligible(
+                  placement, placement[0]),
+          "real two-stage layer placement enables stage-major prefill");
 }
 
 static void test_cpu_spill(void) {
@@ -645,13 +730,14 @@ static void test_cuda_tp_output_head_moves_to_lower_half(void) {
     int placement[DS4_N_ENTRIES] = {0};
     int multi_tier = 0;
     int n_entries = 0;
-    int rc = ds4_test_classify_multi_tier_with_ctx_cuda_tp(tensors,
-                                                           n,
-                                                           &cfg,
-                                                           4096,
-                                                           placement,
-                                                           &multi_tier,
-                                                           &n_entries);
+    int rc;
+#ifdef DS4_ROCM_BUILD
+    rc = ds4_test_classify_multi_tier_with_ctx_gpu_tp_cpu_moe(
+            tensors, n, &cfg, 4096, placement, &multi_tier, &n_entries);
+#else
+    rc = ds4_test_classify_multi_tier_with_ctx_cuda_tp(
+            tensors, n, &cfg, 4096, placement, &multi_tier, &n_entries);
+#endif
     CHECK(rc == 0, "CUDA TP output-head classify succeeds");
     CHECK(multi_tier == 1, "CUDA TP output-head model is multi-tier");
     CHECK(n_entries == DS4_N_ENTRIES, "CUDA TP output-head n_entries");
@@ -664,6 +750,415 @@ static void test_cuda_tp_output_head_moves_to_lower_half(void) {
 
     restore_env_value("DS4_CUDA_PREFILL_PIPELINE", old_pipe);
     restore_env_value("DS4_METAL_PREFILL_CHUNK", old_chunk);
+}
+
+static int build_cpu_moe_offload_model(ds4_test_fake_tensor *out,
+                                       int cap,
+                                       uint64_t *expert_bytes_out) {
+    const int need = 2 + 4 * DS4_N_LAYER_LOCAL;
+    if (!out || cap < need) return -1;
+    static char names[2 + 4 * DS4_N_LAYER_LOCAL][40];
+    const uint64_t mib = 1024ull * 1024ull;
+    int n = 0;
+    uint64_t expert_bytes = 0;
+
+    snprintf(names[n], sizeof(names[n]), "token_embd.weight");
+    out[n].name = names[n];
+    out[n].bytes = 512ull * mib;
+    n++;
+    for (int il = 0; il < DS4_N_LAYER_LOCAL; il++) {
+        snprintf(names[n], sizeof(names[n]), "blk.%d.attn_q.weight", il);
+        out[n].name = names[n];
+        out[n].bytes = 64ull * mib;
+        n++;
+        snprintf(names[n], sizeof(names[n]),
+                 "blk.%d.ffn_gate_exps.weight", il);
+        out[n].name = names[n];
+        out[n].bytes = 576ull * mib;
+        expert_bytes += out[n].bytes;
+        n++;
+        snprintf(names[n], sizeof(names[n]),
+                 "blk.%d.ffn_up_exps.weight", il);
+        out[n].name = names[n];
+        out[n].bytes = 576ull * mib;
+        expert_bytes += out[n].bytes;
+        n++;
+        snprintf(names[n], sizeof(names[n]),
+                 "blk.%d.ffn_down_exps.weight", il);
+        out[n].name = names[n];
+        out[n].bytes = 576ull * mib;
+        expert_bytes += out[n].bytes;
+        n++;
+    }
+    snprintf(names[n], sizeof(names[n]), "output.weight");
+    out[n].name = names[n];
+    out[n].bytes = ((512ull * mib) / DS4_N_VOCAB_LOCAL) *
+                   DS4_N_VOCAB_LOCAL;
+    n++;
+    if (expert_bytes_out) *expert_bytes_out = expert_bytes;
+    return n;
+}
+
+static int record_model_fd_map_binding(int fd, const void *model_map) {
+    g_bound_model_fd = fd;
+    g_bound_model_map = model_map;
+    return 1;
+}
+
+static int reject_model_fd_map_binding(int fd, const void *model_map) {
+    g_bound_model_fd = fd;
+    g_bound_model_map = model_map;
+    return 0;
+}
+
+static void test_rocm_tp_ssd_source_contract(void) {
+    fprintf(stderr, "RUN: test_rocm_tp_ssd_source_contract\n");
+    CHECK(ds4_test_dynamic_moe_available_after_reserves(
+                  40u, 30u, 5u, 3u) == 22u,
+          "dynamic MoE obeys configured remaining VRAM before reserves");
+    CHECK(ds4_test_dynamic_moe_available_after_reserves(
+                  20u, 30u, 5u, 3u) == 17u,
+          "dynamic MoE also obeys lower physical free VRAM");
+    CHECK(ds4_test_dynamic_moe_available_after_reserves(
+                  40u, 5u, 6u, 1u) == 0u,
+          "dynamic MoE refuses a fully consumed configured budget");
+    const uint64_t mib = 1024ull * 1024ull;
+    const uint64_t gib = 1024ull * mib;
+    const uint64_t transient = 2ull * gib;
+    const uint64_t expert_bytes = 27ull * mib / 4ull; /* 6.75 MiB */
+    const uint32_t exact_experts = 4000u;
+    const uint64_t exact_budget = transient +
+        (uint64_t)exact_experts * expert_bytes;
+    uint64_t budget = 0;
+    uint64_t required = 0;
+
+    CHECK(ds4_test_dynamic_moe_cache_budget_for_tier(
+                  exact_budget, 0, exact_experts, expert_bytes,
+                  &budget, &required) == 0,
+          "exact expert-count budget fits at its byte frontier");
+    CHECK(budget == exact_budget && required == exact_budget,
+          "exact count adds the backend transient reserve without rounding");
+    CHECK((budget - transient) / expert_bytes == exact_experts &&
+              (budget - transient) % expert_bytes == 0,
+          "backend persistent remainder contains exactly N expert slots");
+
+    budget = 0;
+    required = 0;
+    CHECK(ds4_test_dynamic_moe_cache_budget_for_tier(
+                  exact_budget - 1u, 0, exact_experts, expert_bytes,
+                  &budget, &required) != 0,
+          "exact expert count fails instead of silently shrinking");
+    CHECK(budget == 0 && required == exact_budget,
+          "failed exact request reports its complete required budget");
+
+    budget = 0;
+    required = UINT64_MAX;
+    CHECK(ds4_test_dynamic_moe_cache_budget_for_tier(
+                  40ull * gib, 32ull * gib, 0, expert_bytes,
+                  &budget, &required) == 0,
+          "NGB cap accepts safety-reserved free space above the cap");
+    CHECK(budget == 32ull * gib && required == 0,
+          "NGB remains a total per-tier cap including transient workspace");
+
+    budget = 0;
+    CHECK(ds4_test_dynamic_moe_cache_budget_for_tier(
+                  31ull * gib + 17ull * mib, 32ull * gib, 0, expert_bytes,
+                  &budget, NULL) == 0,
+          "NGB budget accepts a lower post-reserve availability");
+    CHECK(budget == 31ull * gib,
+          "NGB cap shrinks and granule-rounds only after safety reserves");
+
+    uint64_t q8_budget = UINT64_MAX;
+    budget = 0;
+    required = 0;
+    CHECK(ds4_test_dynamic_moe_partition_budget_for_tier(
+                  exact_budget + 2ull * gib, 0, exact_experts,
+                  expert_bytes, transient + 256ull * expert_bytes,
+                  &budget, &q8_budget, &required) == 0,
+          "exact expert partition accepts real Q8 surplus");
+    CHECK(budget == exact_budget && q8_budget == 2ull * gib &&
+              required == exact_budget,
+          "exact expert slots take priority and Q8 receives only surplus");
+
+    budget = 0;
+    q8_budget = 0;
+    CHECK(ds4_test_dynamic_moe_partition_budget_for_tier(
+                  40ull * gib, 32ull * gib, 0, expert_bytes,
+                  4ull * gib, &budget, &q8_budget, NULL) == 0,
+          "NGB partition accepts post-fixed-reserve pool");
+    CHECK(budget == 32ull * gib && q8_budget == 4ull * gib,
+          "NGB expert cap is preserved and Q8 is capped from true surplus");
+
+    budget = 0;
+    q8_budget = 0;
+    CHECK(ds4_test_dynamic_moe_partition_budget_for_tier(
+                  12ull * gib, 0, 0, expert_bytes, 4ull * gib,
+                  &budget, &q8_budget, NULL) == 0,
+          "automatic expert/Q8 partition succeeds");
+    CHECK(budget == 8ull * gib && q8_budget == 4ull * gib,
+          "automatic partition keeps the tuned Q8 cap without starving experts");
+    CHECK(budget + q8_budget <= 12ull * gib,
+          "expert and Q8 promises never exceed one available pool");
+
+    CHECK(ds4_test_dynamic_moe_tp_tier_retains_q8(2, 0, false),
+          "exact two-GPU local TP retains Q8 acceleration on the home tier");
+    CHECK(!ds4_test_dynamic_moe_tp_tier_retains_q8(2, 1, false),
+          "exact two-GPU local TP gives the unused partner Q8 allowance to experts");
+    CHECK(ds4_test_dynamic_moe_tp_tier_retains_q8(2, 1, true),
+          "explicit rollback restores the partner-tier Q8 allowance");
+    CHECK(!ds4_test_dynamic_moe_tp_tier_retains_q8_for_contract(
+                      2, 1, false, 0, 0),
+          "automatic partner sizing reclaims its Q8 allowance");
+    CHECK(ds4_test_dynamic_moe_tp_tier_retains_q8_for_contract(
+                      2, 1, false, 8ull * gib, 0),
+          "explicit byte cap keeps genuine surplus eligible for Q8");
+    CHECK(ds4_test_dynamic_moe_tp_tier_retains_q8_for_contract(
+                      2, 1, false, 0, exact_experts),
+          "explicit expert count keeps genuine surplus eligible for Q8");
+
+    budget = 0;
+    q8_budget = UINT64_MAX;
+    CHECK(ds4_test_dynamic_moe_partition_budget_for_tier_policy(
+                  12ull * gib, 0, 0, expert_bytes, 4ull * gib, false,
+                  &budget, &q8_budget, NULL) == 0,
+          "generation-first partner partition succeeds");
+    CHECK(budget == 12ull * gib && q8_budget == 0,
+          "partner automatic partition reclaims all four Q8 GiB for experts");
+
+    budget = 0;
+    q8_budget = UINT64_MAX;
+    CHECK(ds4_test_dynamic_moe_partition_budget_for_tier_policy(
+                  12ull * gib, 8ull * gib, 0, expert_bytes, 4ull * gib,
+                  ds4_test_dynamic_moe_tp_tier_retains_q8_for_contract(
+                          2, 1, false, 8ull * gib, 0),
+                  &budget, &q8_budget, NULL) == 0,
+          "explicit partner byte-cap partition succeeds");
+    CHECK(budget == 8ull * gib && q8_budget == 4ull * gib,
+          "partner byte cap preserves experts and assigns only true surplus to Q8");
+
+    budget = 0;
+    q8_budget = UINT64_MAX;
+    required = 0;
+    CHECK(ds4_test_dynamic_moe_partition_budget_for_tier_policy(
+                  exact_budget + 2ull * gib, 0, exact_experts,
+                  expert_bytes, transient + 256ull * expert_bytes,
+                  ds4_test_dynamic_moe_tp_tier_retains_q8_for_contract(
+                          2, 1, false, 0, exact_experts),
+                  &budget, &q8_budget, &required) == 0,
+          "explicit partner exact-count partition succeeds");
+    CHECK(budget == exact_budget && q8_budget == 2ull * gib &&
+              required == exact_budget,
+          "partner exact count preserves slots and assigns only true surplus to Q8");
+
+    unsigned char model_map_sentinel = 0;
+    g_bound_model_fd = -1;
+    g_bound_model_map = NULL;
+    CHECK(ds4_test_bind_model_file_for_map(
+                  37, &model_map_sentinel, record_model_fd_map_binding),
+          "multi-tier model binding succeeds through the fd+map API");
+    CHECK(g_bound_model_fd == 37 &&
+              g_bound_model_map == &model_map_sentinel,
+          "multi-tier binding passes the exact fd and model map together");
+    CHECK(!ds4_test_bind_model_file_for_map(
+                   38, &model_map_sentinel, reject_model_fd_map_binding),
+          "multi-tier binding propagates backend failure");
+}
+
+static void test_gpu_tp_cpu_moe_offload_planner_and_ranges(void) {
+    fprintf(stderr, "RUN: test_gpu_tp_cpu_moe_offload_planner_and_ranges\n");
+    ds4_test_fake_tensor tensors[2 + 4 * DS4_N_LAYER_LOCAL];
+    uint64_t routed_bytes = 0;
+    const int n = build_cpu_moe_offload_model(
+            tensors, (int)(sizeof(tensors) / sizeof(tensors[0])),
+            &routed_bytes);
+    CHECK(n > 0, "CPU MoE synthetic model built");
+    if (n <= 0) return;
+
+    const uint64_t expected_routed =
+        72ull * 1024ull * 1024ull * 1024ull +
+        576ull * 1024ull * 1024ull;
+    CHECK(routed_bytes == expected_routed,
+          "synthetic routed store is exactly 72.5625 GiB");
+
+    const size_t permanent_half = ds4_test_compute_entry_bytes_sum_gpu_tp(
+            tensors, n, 4096, false);
+    const size_t cpu_offload = ds4_test_compute_entry_bytes_sum_gpu_tp(
+            tensors, n, 4096, true);
+    CHECK(permanent_half > cpu_offload,
+          "CPU MoE planner removes permanent expert storage");
+    CHECK(permanent_half - cpu_offload == routed_bytes / 2u,
+          "planner removes the exact permanent half-expert charge");
+
+    int gate_index = -1, up_index = -1, down_index = -1, dense_index = -1;
+    for (int i = 0; i < n; i++) {
+        if (!strcmp(tensors[i].name, "blk.0.ffn_gate_exps.weight")) gate_index = i;
+        if (!strcmp(tensors[i].name, "blk.0.ffn_up_exps.weight")) up_index = i;
+        if (!strcmp(tensors[i].name, "blk.0.ffn_down_exps.weight")) down_index = i;
+        if (!strcmp(tensors[i].name, "blk.0.attn_q.weight")) dense_index = i;
+    }
+    CHECK(ds4_test_cpu_moe_tensor_is_cached(tensors, n, gate_index) == 0,
+          "per-device cache skips routed gate range");
+    CHECK(ds4_test_cpu_moe_tensor_is_cached(tensors, n, up_index) == 0,
+          "per-device cache skips routed up range");
+    CHECK(ds4_test_cpu_moe_tensor_is_cached(tensors, n, down_index) == 0,
+          "per-device cache skips routed down range");
+    CHECK(ds4_test_cpu_moe_tensor_is_cached(tensors, n, dense_index) == 1,
+          "per-device cache retains non-routed layer range");
+
+    ds4_gpu_config cfg;
+    memset(&cfg, 0, sizeof(cfg));
+    cfg.n_gpus = 2;
+    cfg.device_indices[0] = 0;
+    cfg.device_indices[1] = 1;
+    cfg.vram_bytes[0] = 32ull * 1024ull * 1024ull * 1024ull;
+    cfg.vram_bytes[1] = 32ull * 1024ull * 1024ull * 1024ull;
+    cfg.safety_margin_bytes = 512ull * 1024ull * 1024ull;
+
+    int placement[DS4_N_ENTRIES] = {0};
+    int multi_tier = 0;
+    int n_entries = 0;
+    const int permanent_rc = ds4_test_classify_multi_tier_with_ctx_cuda_tp(
+            tensors, n, &cfg, 4096, placement, &multi_tier, &n_entries);
+#ifdef DS4_ROCM_BUILD
+    CHECK(permanent_rc != 0,
+          "ROCm TP refuses an implicit expert source");
+#else
+    CHECK(permanent_rc != 0,
+          "two 32 GiB GPUs cannot hold permanent routed-expert halves");
+#endif
+
+    memset(placement, 0, sizeof(placement));
+    multi_tier = 0;
+    n_entries = 0;
+    const int offload_rc =
+        ds4_test_classify_multi_tier_with_ctx_gpu_tp_cpu_moe(
+                tensors, n, &cfg, 4096, placement,
+                &multi_tier, &n_entries);
+    CHECK(offload_rc == 0,
+          "two 32 GiB GPUs fit when routed experts use CPU RAM");
+    CHECK(multi_tier == 1,
+          "paired GPU TP stays multi-tier when all layer homes are tier 0");
+    CHECK(n_entries == DS4_N_ENTRIES,
+          "CPU MoE placement returns every model entry");
+    int cpu_spills = 0;
+    int non_home_entries = 0;
+    for (int i = 0; i < n_entries; i++) {
+        if (placement[i] == DS4_LAYER_PACK_CPU) cpu_spills++;
+        if (placement[i] != 0) non_home_entries++;
+    }
+    CHECK(cpu_spills == 0,
+          "expert separation avoids whole-layer CPU spill");
+    CHECK(non_home_entries == 0,
+          "exact two-card TP places every persistent layer KV cache on tier 0");
+    CHECK(!ds4_test_prefill_pipeline_placement_eligible(
+                   placement, placement[0]),
+          "all-home-tier-0 placement skips the optional prefill pipeline");
+
+#ifdef DS4_ROCM_BUILD
+    memset(placement, 0, sizeof(placement));
+    multi_tier = 0;
+    n_entries = 0;
+    const int ssd_rc = ds4_test_classify_multi_tier_with_ctx_gpu_tp_ssd(
+            tensors, n, &cfg, 4096, placement, &multi_tier, &n_entries);
+    CHECK(ssd_rc == 0,
+          "explicit SSD is accepted as the local ROCm TP expert source");
+    CHECK(multi_tier == 1 && n_entries == DS4_N_ENTRIES,
+          "explicit SSD source retains complete multi-tier placement");
+    int ssd_spills = 0;
+    for (int i = 0; i < n_entries; i++) {
+        if (placement[i] == DS4_LAYER_PACK_CPU) ssd_spills++;
+    }
+    CHECK(ssd_spills == 0,
+          "SSD-sourced routed experts avoid whole-layer CPU spill");
+#endif
+}
+
+static uint64_t expected_flash_tp_kv_bytes(uint32_t ctx) {
+    /* Independent DeepSeek V4 Flash allocation oracle for TP's default
+     * 2048-token prefill chunk: 43 raw caches, 21 ratio-4 layers (including
+     * indexer state), and 20 ratio-128 layers. */
+    const uint32_t prefill_cap = 2048u;
+    uint32_t raw_cap = 128u + prefill_cap;
+    raw_cap = (raw_cap + 255u) & ~255u;
+    if (raw_cap > 8192u) raw_cap = 8192u;
+    if (raw_cap > ctx) raw_cap = ctx;
+
+    const uint64_t raw =
+        (uint64_t)DS4_N_LAYER_LOCAL * raw_cap * 512u * sizeof(float);
+    const uint64_t ratio4_cap = ctx / 4u + 2u;
+    const uint64_t ratio128_cap = ctx / 128u + 2u;
+    const uint64_t ratio4 =
+        21u * ratio4_cap * (512u + 128u) * sizeof(float);
+    const uint64_t ratio128 =
+        20u * ratio128_cap * 512u * sizeof(float);
+    return raw + ratio4 + ratio128;
+}
+
+static void test_gpu_tp_kv_reserve_32k_256k(void) {
+    fprintf(stderr, "RUN: test_gpu_tp_kv_reserve_32k_256k\n");
+    char *old_raw = save_env_value("DS4_METAL_GRAPH_RAW_CAP");
+    unsetenv("DS4_METAL_GRAPH_RAW_CAP");
+    ds4_test_seed_compress_ratios();
+
+    const uint32_t ctx32k = 32768u;
+    const uint32_t ctx256k = 262144u;
+    const size_t kv32k = ds4_test_compute_entry_bytes_sum_gpu_tp(
+            NULL, 0, (int)ctx32k, true);
+    const size_t kv256k = ds4_test_compute_entry_bytes_sum_gpu_tp(
+            NULL, 0, (int)ctx256k, true);
+    CHECK(kv32k == expected_flash_tp_kv_bytes(ctx32k),
+          "32K TP planner charges the exact 0.609 GiB home-tier KV reserve");
+    CHECK(kv256k == expected_flash_tp_kv_bytes(ctx256k),
+          "256K TP planner charges the exact 3.549 GiB home-tier KV reserve");
+    CHECK(kv32k == UINT64_C(653976576),
+          "32K TP KV reserve remains pinned to the production shape");
+    CHECK(kv256k == UINT64_C(3810190336),
+          "256K TP KV reserve remains pinned to the production shape");
+    CHECK(kv256k > kv32k,
+          "256K context reserves more persistent KV than 32K context");
+#ifdef DS4_ROCM_BUILD
+    const uint32_t rocm_raw_cap =
+        ds4_test_planner_raw_cap((int)ctx256k, 2048u);
+    setenv("DS4_METAL_GRAPH_RAW_CAP", "128", 1);
+    CHECK(ds4_test_planner_raw_cap((int)ctx256k, 2048u) == rocm_raw_cap,
+          "ROCm planner ignores the Metal raw-cap override like runtime");
+#endif
+
+    ds4_test_clear_compress_ratios();
+    restore_env_value("DS4_METAL_GRAPH_RAW_CAP", old_raw);
+}
+
+static void test_dynamic_moe_shared_prefill_accounting(void) {
+    fprintf(stderr, "RUN: test_dynamic_moe_shared_prefill_accounting\n");
+    const int ctx = 262144;
+    const uint32_t prefill = 2048;
+    size_t one = 0;
+    size_t shared = 0;
+    const uint64_t one_unshared =
+        ds4_test_dynamic_moe_graph_reserve_bytes(
+            ctx, prefill, 1, false, &one, &shared);
+    const uint64_t one_shared =
+        ds4_test_dynamic_moe_graph_reserve_bytes(
+            ctx, prefill, 1, true, NULL, NULL);
+    const uint64_t four_unshared =
+        ds4_test_dynamic_moe_graph_reserve_bytes(
+            ctx, prefill, 4, false, NULL, NULL);
+    const uint64_t four_shared =
+        ds4_test_dynamic_moe_graph_reserve_bytes(
+            ctx, prefill, 4, true, NULL, NULL);
+
+    CHECK(one > 0, "one-session graph reserve is nonzero at 256K");
+    CHECK(shared > 0 && shared < one,
+          "shared prefill workspace is a strict subset of graph reserve");
+    CHECK(one_unshared == one && one_shared == one,
+          "one session reserves one graph regardless of sharing flag");
+    CHECK(four_unshared == 4u * (uint64_t)one,
+          "four unshared sessions reserve four complete graphs");
+    CHECK(four_shared == (uint64_t)shared +
+                         4u * ((uint64_t)one - shared),
+          "four shared sessions reserve prefill once and decode scratch four times");
+    CHECK(four_unshared - four_shared == 3u * (uint64_t)shared,
+          "shared planner removes exactly three duplicate prefill workspaces");
 }
 
 int main(void) {
@@ -679,6 +1174,10 @@ int main(void) {
     test_glm_session_count_accounting();
     test_cuda_tp_prefill_default_accounting();
     test_cuda_tp_output_head_moves_to_lower_half();
+    test_rocm_tp_ssd_source_contract();
+    test_gpu_tp_cpu_moe_offload_planner_and_ranges();
+    test_gpu_tp_kv_reserve_32k_256k();
+    test_dynamic_moe_shared_prefill_accounting();
 
     fprintf(stderr, "\ntest_engine_mgpu_placement: %d/%d checks passed (%d failed)\n",
             g_checks - g_failures, g_checks, g_failures);

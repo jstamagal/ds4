@@ -12,27 +12,94 @@ static int g_model_cache_full;
 static int g_ssd_streaming_mode;
 static cudaStream_t g_model_upload_stream;
 static cudaStream_t g_stream_selected_upload_stream;
-static cudaStream_t g_selected_readback_stream;
-static cudaEvent_t g_selected_readback_event;
-static uint64_t g_selected_readback_event_value;
+struct rocm_selected_readback_context {
+    cudaStream_t stream;
+    cudaEvent_t event;
+    uint64_t event_value;
+    int physical_device;
+    int physical_device_valid;
+};
+static rocm_selected_readback_context
+    g_selected_readback[DS4_MAX_GPUS];
 static cublasHandle_t g_cublas;
 static int g_cublas_ready;
-#ifdef __HIP_PLATFORM_AMD__
+/* Tensor device_id fields are logical tiers; HIP reports physical ordinals.
+ * In multi-device mode g_cublas aliases the handle owned by the active tier. */
+static int g_current_logical_tier = -1;
+
+/* Implemented by ds4_rocm_compat.cu.  The compatibility layer owns the
+ * cross-device copy machinery and per-device selective model caches; the
+ * core runtime below owns the g_gpu[] HIP streams, events, BLAS handles and
+ * scratch allocations. */
+extern "C" int ds4_rocm_cleanup_mgpu_backend(void);
+#if DS4_ROCM_HAVE_HIPBLASLT
 #include "ds4_rocm_hipblaslt.cuh"
 #endif
 static int g_quality_mode;
+static int g_cublas_quality_mode[DS4_MAX_GPUS];
+static int g_cublas_quality_valid[DS4_MAX_GPUS];
+static uint64_t g_cublas_quality_generation[DS4_MAX_GPUS];
+static uint64_t g_quality_apply_generation;
 static int g_glm_model;
 
 enum {
     DS4_ROCM_N_EXPERT = 256u,
     DS4_ROCM_MAX_N_EXPERT = 384u,
     DS4_ROCM_N_EXPERT_USED = 8u,
+    DS4_ROCM_CPU_MOE_COORDINATOR_SELECTED_MAX =
+        DS4_ROCM_N_EXPERT_USED * 2u,
+    DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS = 6u,
     DS4_ROCM_STREAM_READ_WORKERS = DS4_ROCM_N_EXPERT_USED * 3u,
     DS4_ROCM_STREAM_READ_DEFAULT_WORKERS = 16u,
     DS4_ROCM_STREAM_READ_MAX_JOBS = DS4_ROCM_MAX_N_EXPERT * 3u,
     DS4_ROCM_STREAM_CACHE_LAYER_STATS_MAX = 128u,
     DS4_ROCM_COMPRESSOR_MAX_RATIO = 128u
 };
+#define DS4_ROCM_SELECTED_READBACK_TIER_SHIFT 56u
+#define DS4_ROCM_SELECTED_READBACK_VALUE_MASK \
+    ((UINT64_C(1) << DS4_ROCM_SELECTED_READBACK_TIER_SHIFT) - UINT64_C(1))
+static_assert(DS4_MAX_GPUS <= 256,
+              "selected-readback tokens reserve eight bits for the tier");
+
+static uint64_t rocm_selected_readback_token(int logical_tier,
+                                             uint64_t event_value) {
+    return ((uint64_t)(uint32_t)logical_tier
+            << DS4_ROCM_SELECTED_READBACK_TIER_SHIFT) |
+           (event_value & DS4_ROCM_SELECTED_READBACK_VALUE_MASK);
+}
+
+static int rocm_selected_readback_token_decode(uint64_t token,
+                                               int *logical_tier,
+                                               uint64_t *event_value) {
+    if (!logical_tier || !event_value || token == 0) return 0;
+    const uint64_t value = token & DS4_ROCM_SELECTED_READBACK_VALUE_MASK;
+    const uint64_t tier = token >> DS4_ROCM_SELECTED_READBACK_TIER_SHIFT;
+    if (value == 0 || tier >= (uint64_t)g_n_gpus ||
+        tier >= (uint64_t)DS4_MAX_GPUS) {
+        return 0;
+    }
+    *logical_tier = (int)tier;
+    *event_value = value;
+    return 1;
+}
+
+static rocm_selected_readback_context *
+rocm_selected_readback_context_for_token(uint64_t token,
+                                         int *logical_tier) {
+    int tier = -1;
+    uint64_t value = 0;
+    if (!rocm_selected_readback_token_decode(token, &tier, &value)) {
+        return NULL;
+    }
+    rocm_selected_readback_context &ctx = g_selected_readback[tier];
+    if (!ctx.event || !ctx.physical_device_valid ||
+        ctx.physical_device != g_gpu[tier].device_id ||
+        value > ctx.event_value) {
+        return NULL;
+    }
+    if (logical_tier) *logical_tier = tier;
+    return &ctx;
+}
 #define DS4_ROCM_EXPERT_WEIGHT_SCALE 1.5f
 #define DS4_ROCM_EXPERT_WEIGHT_SCALE_TOL 1.0e-6f
 
@@ -68,6 +135,8 @@ struct cuda_q8_f16_range {
     uint64_t in_dim;
     uint64_t out_dim;
     __half *device_ptr;
+    int logical_tier;
+    int physical_device;
 };
 
 struct cuda_q8_f16_transpose_range {
@@ -77,6 +146,42 @@ struct cuda_q8_f16_transpose_range {
     uint64_t in_dim;
     uint64_t out_dim;
     __half *device_ptr;
+    int logical_tier;
+    int physical_device;
+};
+
+struct cuda_q8_f16_key {
+    const void *host_base;
+    uint64_t offset;
+    uint64_t weight_bytes;
+    uint64_t in_dim;
+    uint64_t out_dim;
+    int physical_device;
+
+    bool operator==(const cuda_q8_f16_key &other) const {
+        return host_base == other.host_base && offset == other.offset &&
+               weight_bytes == other.weight_bytes && in_dim == other.in_dim &&
+               out_dim == other.out_dim &&
+               physical_device == other.physical_device;
+    }
+};
+
+struct cuda_q8_f16_key_hash {
+    size_t operator()(const cuda_q8_f16_key &key) const {
+        size_t h = (size_t)(uintptr_t)key.host_base;
+        const uint64_t values[] = {
+            key.offset,
+            key.weight_bytes,
+            key.in_dim,
+            key.out_dim,
+            (uint64_t)(uint32_t)key.physical_device,
+        };
+        for (uint64_t value : values) {
+            h ^= (size_t)(value + UINT64_C(0x9e3779b97f4a7c15) +
+                          ((uint64_t)h << 6u) + ((uint64_t)h >> 2u));
+        }
+        return h;
+    }
 };
 
 struct cuda_stream_selected_cache {
@@ -119,6 +224,95 @@ struct cuda_stream_resident_expert {
     uint64_t bytes;
     uint64_t last_used;
     int pooled;
+};
+
+/* The selected-expert cache is shared by RAM and SSD backing sources.  RAM
+ * mode copies the complete routed-expert set into an anonymous arena (locked
+ * by default); SSD mode reads cache misses from the duplicated model fd into
+ * the tier's pinned staging buffer.  The engine retains its ordinary model
+ * mapping/descriptor lifecycle in either mode. */
+struct rocm_cpu_moe_host_table {
+    ds4_gpu_stream_expert_table table;
+    uint64_t arena_offset;
+    uint64_t expert_bytes;
+    uint32_t cache_id;
+};
+
+struct rocm_cpu_moe_device_slab {
+    char *base;
+    uint64_t bytes;
+    uint32_t slots;
+    int physical_device;
+};
+
+struct rocm_cpu_moe_device_entry {
+    uint64_t key;
+    char *base;
+    uint64_t last_used;
+};
+
+struct rocm_cpu_moe_stage {
+    void *host;
+    cudaStream_t stream;
+    cudaEvent_t ready;
+    int pending;
+    int physical_device;
+};
+
+struct rocm_cpu_moe_aux_owner {
+    void *ptr;
+    uint64_t bytes;
+    int physical_device;
+};
+
+struct rocm_cpu_moe_tier_cache {
+    int physical_device;
+    int physical_device_valid;
+    int release_pending;
+    uint64_t budget_bytes;
+    uint64_t slot_bytes;
+    uint32_t max_slots;
+    uint32_t allocated_slots;
+    uint64_t clock;
+    std::vector<rocm_cpu_moe_device_slab> slabs;
+    std::vector<char *> free_slots;
+    std::vector<rocm_cpu_moe_device_entry> entries;
+    std::unordered_map<uint64_t, size_t> index;
+    rocm_cpu_moe_stage stage[2];
+    uint64_t stage_bytes;
+    cudaEvent_t last_use;
+    int last_use_recorded;
+    char *compact_gate;
+    char *compact_up;
+    char *compact_down;
+    uint64_t compact_gate_bytes;
+    uint64_t compact_down_bytes;
+    const char **slot_ptrs;
+    uint64_t slot_ptr_capacity;
+    int32_t *selected_ids;
+    uint64_t selected_capacity;
+    ds4_gpu_tensor selected_tensor;
+    int32_t *owned_selected;
+    float *owned_weights;
+    uint64_t owned_pair_capacity;
+    /* Replacement allocations whose rollback free failed.  They are never
+     * exposed to kernels but remain owned/accounted until checked teardown. */
+    std::vector<rocm_cpu_moe_aux_owner> orphan_aux;
+    std::vector<int32_t> source_ids;
+    uint32_t exec_layer;
+    uint32_t exec_cache_id;
+    uint32_t exec_tokens;
+    uint32_t exec_selected;
+    uint32_t exec_unique;
+    std::vector<char *> exec_entry_bases;
+    uint32_t exec_original_rank[DS4_ROCM_N_EXPERT_USED];
+    uint32_t exec_original_rank_count;
+    uint32_t exec_home_rank_mask;
+    ds4_gpu_tensor exec_weights_tensor;
+    int exec_cache_aware_assignment;
+    int exec_slot_ptrs;
+    int exec_ready;
+    int exec_eager_ready;
 };
 
 /*
@@ -260,25 +454,84 @@ struct cuda_stream_cache_layer_stats {
     uint64_t batch_misses;
 };
 
+/* Opt-in decode profiling only.  The first three counters partition valid
+ * routed positions by whether their assigned tier can execute immediately,
+ * the other tier already owns the expert, or neither tier owns it.  The last
+ * three expose the same pre-prepare state without folding away which cache
+ * owns the sole resident copy; `both` plus those two plus `miss_neither`
+ * therefore also partition samples. */
+struct rocm_cpu_moe_profile_rank_stats {
+    uint64_t samples;
+    uint64_t assigned_hits;
+    uint64_t assigned_miss_other_hit;
+    uint64_t miss_neither;
+    uint64_t both;
+    uint64_t home_only;
+    uint64_t peer_only;
+};
+
+struct rocm_cpu_moe_profile_resident_stats {
+    uint64_t samples;
+    uint64_t intersection_sum;
+    uint64_t intersection_max;
+    uint64_t intersection_final;
+    uint64_t union_sum;
+    uint64_t union_max;
+    uint64_t union_final;
+    uint64_t duplicate_bytes_sum;
+    uint64_t duplicate_bytes_max;
+    uint64_t duplicate_bytes_final;
+};
+
+/* Read-only cache-placement simulation for the six-expert decode path.  A
+ * policy records the score selected by one lexicographic objective and how
+ * often that score improves on the fixed original-rank split. */
+struct rocm_cpu_moe_profile_assignment_policy_stats {
+    uint64_t selected_total_misses;
+    uint64_t selected_max_tier_misses;
+    uint64_t improved_calls;
+    uint64_t primary_misses_saved;
+};
+
+struct rocm_cpu_moe_profile_assignment_stats {
+    uint64_t samples;
+    uint64_t fixed_home_misses;
+    uint64_t fixed_peer_misses;
+    uint64_t fixed_total_misses;
+    uint64_t fixed_max_tier_misses;
+    rocm_cpu_moe_profile_assignment_policy_stats whole_total_first;
+    rocm_cpu_moe_profile_assignment_policy_stats whole_max_first;
+    rocm_cpu_moe_profile_assignment_policy_stats arbitrary_total_first;
+    rocm_cpu_moe_profile_assignment_policy_stats arbitrary_max_first;
+};
+
 static std::vector<cuda_model_range> g_model_ranges;
 static std::vector<cuda_model_arena> g_model_arenas;
 static std::vector<cuda_model_image> g_model_images;
 static std::unordered_map<uint64_t, size_t> g_model_range_by_offset;
-static std::vector<cuda_q8_f16_range> g_q8_f16_ranges;
-static std::unordered_map<uint64_t, size_t> g_q8_f16_by_offset;
-static std::vector<cuda_q8_f16_transpose_range> g_q8_f16_transpose_ranges;
-static std::unordered_map<uint64_t, size_t> g_q8_f16_transpose_by_offset;
+static std::vector<cuda_q8_f16_range> g_q8_f16_ranges[DS4_MAX_GPUS];
+static std::unordered_map<cuda_q8_f16_key, size_t,
+                          cuda_q8_f16_key_hash>
+    g_q8_f16_by_key[DS4_MAX_GPUS];
+static std::vector<cuda_q8_f16_transpose_range>
+    g_q8_f16_transpose_ranges[DS4_MAX_GPUS];
+static std::unordered_map<cuda_q8_f16_key, size_t,
+                          cuda_q8_f16_key_hash>
+    g_q8_f16_transpose_by_key[DS4_MAX_GPUS];
 static uint64_t g_model_range_bytes;
-static uint64_t g_q8_f16_bytes;
-static int g_q8_f16_disabled_after_oom;
+static uint64_t g_q8_f16_bytes[DS4_MAX_GPUS];
+static int g_q8_f16_disabled_after_oom[DS4_MAX_GPUS];
 static int g_q8_f16_disabled_for_multi_model;
-static int g_q8_f16_budget_notice_printed;
+static int g_q8_f16_budget_notice_printed[DS4_MAX_GPUS];
+static int g_q8_f16_preload_disabled[DS4_MAX_GPUS];
 static uint64_t g_model_load_progress_next;
 static double g_model_load_progress_last;
 static int g_model_load_progress_started;
 static int g_model_load_progress_tty;
 static void *g_cuda_tmp;
 static uint64_t g_cuda_tmp_bytes;
+static void *g_cuda_tmp_pending;
+static uint64_t g_cuda_tmp_pending_bytes;
 static void *g_model_stage_raw[4];
 static void *g_model_stage[4];
 static cudaEvent_t g_model_stage_event[4];
@@ -297,12 +550,47 @@ static std::vector<cuda_stream_expert_slab> g_stream_expert_slabs;
 static std::vector<char *> g_stream_expert_free_slots;
 static uint64_t g_stream_expert_slot_bytes;
 static uint32_t g_stream_expert_slot_count;
+static int g_cpu_moe_offload_enabled;
+static int g_cpu_moe_offload_finalized;
+static ds4_gpu_moe_expert_source g_moe_expert_source =
+    DS4_GPU_MOE_EXPERT_SOURCE_NONE;
+static uint64_t g_moe_cache_budget_per_tier[DS4_MAX_GPUS];
+static uint32_t g_moe_cache_budget_tiers;
+static uint64_t g_moe_q8_f16_cache_limit_per_tier[DS4_MAX_GPUS];
+static uint32_t g_moe_q8_f16_cache_limit_tiers;
+static int g_moe_ssd_fd = -1;
+static char *g_cpu_moe_host_arena;
+static uint64_t g_cpu_moe_host_arena_bytes;
+static std::vector<rocm_cpu_moe_host_table> g_cpu_moe_host_tables;
+static rocm_cpu_moe_tier_cache g_cpu_moe_tier[DS4_MAX_GPUS];
+static pthread_mutex_t g_cpu_moe_mutex = PTHREAD_MUTEX_INITIALIZER;
+static uint64_t g_cpu_moe_cache_hits[DS4_MAX_GPUS];
+static uint64_t g_cpu_moe_cache_misses[DS4_MAX_GPUS];
+static uint64_t g_cpu_moe_h2d_bytes[DS4_MAX_GPUS];
+static uint64_t g_cpu_moe_profile_calls;
+static uint64_t g_cpu_moe_profile_parallel_calls;
+static double g_cpu_moe_profile_readback_seconds;
+static double g_cpu_moe_profile_prepare_seconds;
+static rocm_cpu_moe_profile_rank_stats
+    g_cpu_moe_profile_rank[DS4_ROCM_CPU_MOE_COORDINATOR_SELECTED_MAX];
+static rocm_cpu_moe_profile_resident_stats g_cpu_moe_profile_resident;
+static rocm_cpu_moe_profile_assignment_stats g_cpu_moe_profile_assignment;
+static int g_cpu_moe_release_pending;
 static cuda_stream_cache_stats g_stream_cache_stats;
 static cuda_stream_cache_layer_stats
     g_stream_cache_layer_stats[DS4_ROCM_STREAM_CACHE_LAYER_STATS_MAX];
 static int g_stream_cache_stats_enabled = -1;
 static int g_stream_cache_layer_stats_enabled = -1;
 static int g_stream_evict_past_layers_first_enabled = -1;
+
+struct rocm_deferred_tensor_owner {
+    void *ptr;
+    uint64_t bytes;
+    int logical_tier;
+    int physical_device;
+};
+static std::vector<rocm_deferred_tensor_owner> g_deferred_tensor_owners;
+static pthread_mutex_t g_deferred_tensor_mutex = PTHREAD_MUTEX_INITIALIZER;
 static int32_t g_routed_moe_selected_override[DS4_ROCM_N_EXPERT_USED];
 static uint32_t g_routed_moe_selected_override_n;
 static cudaEvent_t g_stream_selected_reuse_event;
@@ -365,6 +653,8 @@ static int cuda_stream_batch_selected_reuse_wait(const char *what);
 static int cuda_stream_batch_selected_upload_wait_host(const char *what);
 static void cuda_stream_batch_selected_stage_release(void);
 static void cuda_stream_read_pool_shutdown(void);
+extern "C" int ds4_rocm_activate_device_context(int logical_tier);
+static int rocm_tensor_tier(const ds4_gpu_tensor *tensor);
 
 static int cuda_u64_mul_checked(uint64_t a, uint64_t b, uint64_t *out) {
     if (!out) return 0;
@@ -382,6 +672,3007 @@ static int cuda_u64_add_checked(uint64_t a, uint64_t b, uint64_t *out) {
 static int cuda_u64_mul3_checked(uint64_t a, uint64_t b, uint64_t c, uint64_t *out) {
     uint64_t tmp = 0;
     return cuda_u64_mul_checked(a, b, &tmp) && cuda_u64_mul_checked(tmp, c, out);
+}
+
+static int rocm_restore_physical_device_checked(int previous,
+                                                const char *what) {
+    if (previous < 0) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "%s cannot restore an unknown physical device\n",
+                what ? what : "ROCm operation");
+        g_current_logical_tier = -1;
+        g_cublas = NULL;
+        g_cublas_ready = 0;
+        return 0;
+    }
+    const cudaError_t err = cudaSetDevice(previous);
+    if (err == cudaSuccess) {
+        int logical = -1;
+        for (int tier = 0; tier < g_n_gpus; tier++) {
+            if (g_gpu[tier].device_id == previous) {
+                logical = tier;
+                break;
+            }
+        }
+        if (logical >= 0 && g_gpu[logical].cublas_ready &&
+            g_gpu[logical].cublas) {
+            g_current_logical_tier = logical;
+            g_cublas = (cublasHandle_t)g_gpu[logical].cublas;
+            g_cublas_ready = 1;
+        } else {
+            g_current_logical_tier = -1;
+            g_cublas = NULL;
+            g_cublas_ready = 0;
+        }
+        return 1;
+    }
+    fprintf(stderr,
+            DS4_GPU_LOG_PREFIX
+            "%s could not restore physical device %d: %s\n",
+            what ? what : "ROCm operation", previous,
+            cudaGetErrorString(err));
+    (void)cudaGetLastError();
+    /* A raw HIP device switch does not update the process-wide BLAS alias.
+     * If restoration failed, invalidate that alias rather than letting the
+     * next caller use a handle owned by a different physical device. */
+    g_current_logical_tier = -1;
+    g_cublas = NULL;
+    g_cublas_ready = 0;
+    return 0;
+}
+
+static uint64_t rocm_cpu_moe_align_page(uint64_t value) {
+    const long p = sysconf(_SC_PAGESIZE);
+    const uint64_t page = p > 0 ? (uint64_t)p : 4096u;
+    if (value > UINT64_MAX - (page - 1u)) return 0;
+    return (value + page - 1u) & ~(page - 1u);
+}
+
+static uint64_t rocm_cpu_moe_mem_available(void) {
+    FILE *f = fopen("/proc/meminfo", "r");
+    if (!f) return 0;
+    char key[64];
+    unsigned long long kib = 0;
+    char unit[16];
+    uint64_t result = 0;
+    while (fscanf(f, "%63s %llu %15s", key, &kib, unit) == 3) {
+        if (strcmp(key, "MemAvailable:") == 0) {
+            result = (uint64_t)kib * 1024u;
+            break;
+        }
+    }
+    fclose(f);
+    return result;
+}
+
+static void rocm_cpu_moe_drop_source_range(const void *model_map,
+                                           uint64_t model_size,
+                                           uint64_t offset,
+                                           uint64_t bytes) {
+#ifdef MADV_DONTNEED
+    const long p = sysconf(_SC_PAGESIZE);
+    const uintptr_t page = p > 0 ? (uintptr_t)p : 4096u;
+    const uintptr_t base = (uintptr_t)model_map;
+    if (!model_map || offset > model_size || bytes > model_size - offset ||
+        base > UINTPTR_MAX - offset ||
+        base + (uintptr_t)offset > UINTPTR_MAX - bytes) {
+        return;
+    }
+    const uintptr_t first = base + (uintptr_t)offset;
+    const uintptr_t last = first + (uintptr_t)bytes;
+    if (first > UINTPTR_MAX - (page - 1u)) return;
+    const uintptr_t aligned_first =
+        (first + page - 1u) & ~(page - 1u);
+    const uintptr_t aligned_last = last & ~(page - 1u);
+    if (aligned_last > aligned_first) {
+        /* Only advise full pages wholly owned by this routed tensor.  Boundary
+         * pages may also contain dense GGUF data and must remain untouched. */
+        (void)madvise((void *)aligned_first,
+                      (size_t)(aligned_last - aligned_first),
+                      MADV_DONTNEED);
+    }
+#else
+    (void)model_map;
+    (void)model_size;
+    (void)offset;
+    (void)bytes;
+#endif
+}
+
+static const rocm_cpu_moe_host_table *rocm_cpu_moe_find_table(
+        const void *model_map,
+        uint32_t layer,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes) {
+    for (const rocm_cpu_moe_host_table &h : g_cpu_moe_host_tables) {
+        const ds4_gpu_stream_expert_table &t = h.table;
+        if (t.model_map == model_map && t.layer == layer &&
+            t.gate_offset == gate_offset && t.up_offset == up_offset &&
+            t.down_offset == down_offset &&
+            t.gate_expert_bytes == gate_expert_bytes &&
+            t.down_expert_bytes == down_expert_bytes) {
+            return &h;
+        }
+    }
+    return NULL;
+}
+
+static const char *rocm_moe_expert_source_name(void) {
+    switch (g_moe_expert_source) {
+    case DS4_GPU_MOE_EXPERT_SOURCE_RAM: return "RAM";
+    case DS4_GPU_MOE_EXPERT_SOURCE_SSD: return "SSD";
+    default: return "disabled";
+    }
+}
+
+static int rocm_cpu_moe_tier_release(int tier) {
+    if (tier < 0 || tier >= DS4_MAX_GPUS) return 0;
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    int has_device_owner = c.last_use || c.compact_gate || c.compact_up ||
+        c.compact_down || c.slot_ptrs || c.selected_ids ||
+        c.owned_selected || c.owned_weights || !c.slabs.empty() ||
+        !c.orphan_aux.empty();
+    for (const rocm_cpu_moe_stage &s : c.stage) {
+        has_device_owner = has_device_owner || s.host || s.stream || s.ready;
+    }
+    if (!has_device_owner) {
+        c = rocm_cpu_moe_tier_cache();
+        return 1;
+    }
+
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d %s expert cache cannot save the current physical "
+                "device for release; retaining ownership records\n",
+                tier, rocm_moe_expert_source_name());
+        (void)cudaGetLastError();
+        return 0;
+    }
+    auto finish_release = [&](int result) -> int {
+        const int restored = rocm_restore_physical_device_checked(
+            previous, "dynamic expert-cache release");
+        return result && restored;
+    };
+    if (!c.physical_device_valid || c.physical_device < 0) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d %s expert cache has no physical owner; retaining "
+                "ownership records\n",
+                tier, rocm_moe_expert_source_name());
+        return finish_release(0);
+    }
+
+    /* Preflight every recorded owner before releasing anything.  A failed
+     * activation must leave a wholly retryable cache, not bookkeeping that
+     * still names allocations already freed on another device. */
+    for (const rocm_cpu_moe_stage &s : c.stage) {
+        if ((s.host || s.stream || s.ready) &&
+            s.physical_device != c.physical_device) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d expert staging owner bookkeeping is inconsistent; "
+                    "retaining allocations\n", tier);
+            return finish_release(0);
+        }
+    }
+    for (const rocm_cpu_moe_device_slab &s : c.slabs) {
+        if (s.base && s.physical_device != c.physical_device) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d expert slab owner bookkeeping is inconsistent; "
+                    "retaining allocations\n", tier);
+            return finish_release(0);
+        }
+    }
+    for (const rocm_cpu_moe_aux_owner &owner : c.orphan_aux) {
+        if (!owner.ptr || owner.bytes == 0 ||
+            owner.physical_device != c.physical_device) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d expert auxiliary owner bookkeeping is "
+                    "inconsistent; retaining allocations\n",
+                    tier);
+            return finish_release(0);
+        }
+    }
+    if (cudaSetDevice(c.physical_device) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d %s expert cache cannot activate physical device "
+                "%d for release; retaining ownership records\n",
+                tier, rocm_moe_expert_source_name(), c.physical_device);
+        (void)cudaGetLastError();
+        return finish_release(0);
+    }
+    if (cudaDeviceSynchronize() != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d expert cache owner synchronization failed "
+                "during release; retaining all owners\n",
+                tier);
+        (void)cudaGetLastError();
+        return finish_release(0);
+    }
+    c.release_pending = 1;
+
+    /* Synchronize first so a failed async upload leaves every owner record
+     * intact and retryable. */
+    for (rocm_cpu_moe_stage &s : c.stage) {
+        if (s.pending && s.ready &&
+            cudaEventSynchronize(s.ready) != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d expert staging synchronization failed during "
+                    "release; retaining owners\n",
+                    tier);
+            (void)cudaGetLastError();
+            return finish_release(0);
+        }
+        s.pending = 0;
+    }
+
+    uint64_t slab_accounted_bytes = 0;
+    for (const rocm_cpu_moe_device_slab &s : c.slabs) {
+        if (s.bytes > UINT64_MAX - slab_accounted_bytes) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d expert slab accounting overflow during "
+                    "release; retaining owners\n",
+                    tier);
+            return finish_release(0);
+        }
+        slab_accounted_bytes += s.bytes;
+    }
+    uint64_t aux_accounted_bytes = 0;
+#define DS4_ROCM_ADD_AUX_BYTES(field, bytes_) do {                       \
+        const uint64_t owner_bytes = (uint64_t)(bytes_);                 \
+        if (c.field && owner_bytes >                                    \
+                UINT64_MAX - aux_accounted_bytes) {                     \
+            return finish_release(0);                                    \
+        }                                                                \
+        if (c.field) aux_accounted_bytes += owner_bytes;                 \
+    } while (0)
+    DS4_ROCM_ADD_AUX_BYTES(compact_gate, c.compact_gate_bytes);
+    DS4_ROCM_ADD_AUX_BYTES(compact_up, c.compact_gate_bytes);
+    DS4_ROCM_ADD_AUX_BYTES(compact_down, c.compact_down_bytes);
+    uint64_t slot_ptr_bytes = 0;
+    uint64_t owned_selected_bytes = 0;
+    uint64_t owned_weights_bytes = 0;
+    if (!cuda_u64_mul_checked(c.slot_ptr_capacity,
+                              3u * sizeof(char *), &slot_ptr_bytes) ||
+        !cuda_u64_mul_checked(c.owned_pair_capacity,
+                              sizeof(int32_t), &owned_selected_bytes) ||
+        !cuda_u64_mul_checked(c.owned_pair_capacity,
+                              sizeof(float), &owned_weights_bytes)) {
+        return finish_release(0);
+    }
+    DS4_ROCM_ADD_AUX_BYTES(slot_ptrs, slot_ptr_bytes);
+    DS4_ROCM_ADD_AUX_BYTES(selected_ids, c.selected_capacity);
+    DS4_ROCM_ADD_AUX_BYTES(owned_selected, owned_selected_bytes);
+    DS4_ROCM_ADD_AUX_BYTES(owned_weights, owned_weights_bytes);
+#undef DS4_ROCM_ADD_AUX_BYTES
+    for (const rocm_cpu_moe_aux_owner &owner : c.orphan_aux) {
+        if (owner.bytes > UINT64_MAX - aux_accounted_bytes) {
+            return finish_release(0);
+        }
+        aux_accounted_bytes += owner.bytes;
+    }
+    const int owner_sum_ok =
+        slab_accounted_bytes <= UINT64_MAX - aux_accounted_bytes;
+    const uint64_t total_accounted_bytes = owner_sum_ok
+        ? slab_accounted_bytes + aux_accounted_bytes : UINT64_MAX;
+    if (!owner_sum_ok ||
+        (total_accounted_bytes != 0 &&
+         (tier >= g_n_gpus ||
+          total_accounted_bytes > g_gpu[tier].used_bytes))) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d expert allocation accounting exceeds recorded "
+                "usage; "
+                "retaining owners\n",
+                tier);
+        return finish_release(0);
+    }
+
+    int ok = 1;
+    for (rocm_cpu_moe_stage &s : c.stage) {
+        if (s.ready) {
+            const cudaError_t err = cudaEventDestroy(s.ready);
+            if (err == cudaSuccess) {
+                s.ready = NULL;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d expert staging event free failed: %s; "
+                        "retaining owner\n",
+                        tier, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                ok = 0;
+            }
+        }
+        if (!s.ready && s.stream) {
+            const cudaError_t err = cudaStreamDestroy(s.stream);
+            if (err == cudaSuccess) {
+                s.stream = NULL;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d expert staging stream free failed: %s; "
+                        "retaining owner\n",
+                        tier, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                ok = 0;
+            }
+        }
+        if (!s.ready && !s.stream && s.host) {
+            const cudaError_t err = cudaFreeHost(s.host);
+            if (err == cudaSuccess) {
+                s.host = NULL;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d expert pinned staging free failed: %s; "
+                        "retaining owner\n",
+                        tier, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                ok = 0;
+            }
+        }
+    }
+    if (c.last_use) {
+        const cudaError_t err = cudaEventDestroy(c.last_use);
+        if (err == cudaSuccess) {
+            c.last_use = NULL;
+            c.last_use_recorded = 0;
+        } else {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d expert last-use event free failed: %s; "
+                    "retaining owner\n",
+                    tier, cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            ok = 0;
+        }
+    }
+
+#define DS4_ROCM_RELEASE_MOE_PTR(field, bytes_) do {                      \
+        if (c.field) {                                                     \
+            const cudaError_t release_err =                               \
+                cudaFree((void *)c.field);                                \
+            if (release_err == cudaSuccess) {                             \
+                g_gpu[tier].used_bytes -= (size_t)(bytes_);               \
+                c.field = NULL;                                           \
+            } else {                                                      \
+                fprintf(stderr,                                           \
+                        DS4_GPU_LOG_PREFIX                                \
+                        "tier %d expert " #field " free failed: %s; "  \
+                        "retaining owner\n",                            \
+                        tier, cudaGetErrorString(release_err));            \
+                (void)cudaGetLastError();                                 \
+                ok = 0;                                                   \
+            }                                                             \
+        }                                                                 \
+    } while (0)
+    DS4_ROCM_RELEASE_MOE_PTR(compact_gate, c.compact_gate_bytes);
+    DS4_ROCM_RELEASE_MOE_PTR(compact_up, c.compact_gate_bytes);
+    DS4_ROCM_RELEASE_MOE_PTR(compact_down, c.compact_down_bytes);
+    DS4_ROCM_RELEASE_MOE_PTR(slot_ptrs, slot_ptr_bytes);
+    DS4_ROCM_RELEASE_MOE_PTR(selected_ids, c.selected_capacity);
+    DS4_ROCM_RELEASE_MOE_PTR(owned_selected, owned_selected_bytes);
+    DS4_ROCM_RELEASE_MOE_PTR(owned_weights, owned_weights_bytes);
+#undef DS4_ROCM_RELEASE_MOE_PTR
+
+    size_t retained_aux_count = 0;
+    for (size_t ai = 0; ai < c.orphan_aux.size(); ai++) {
+        const rocm_cpu_moe_aux_owner owner = c.orphan_aux[ai];
+        const cudaError_t err = cudaFree(owner.ptr);
+        if (err == cudaSuccess) {
+            g_gpu[tier].used_bytes -= (size_t)owner.bytes;
+        } else {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d unpublished expert auxiliary free failed: %s; "
+                    "retaining owner\n",
+                    tier, cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            c.orphan_aux[retained_aux_count++] = owner;
+            ok = 0;
+        }
+    }
+    c.orphan_aux.resize(retained_aux_count);
+
+    size_t retained_slab_count = 0;
+    for (size_t si = 0; si < c.slabs.size(); si++) {
+        const rocm_cpu_moe_device_slab s = c.slabs[si];
+        const cudaError_t err = s.base ? cudaFree(s.base) : cudaSuccess;
+        if (err == cudaSuccess) {
+            if (tier < g_n_gpus) {
+                g_gpu[tier].used_bytes -= (size_t)s.bytes;
+            }
+        } else {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d expert slab free failed on physical device %d: "
+                    "%s; retaining owner and accounting\n",
+                    tier, s.physical_device, cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            c.slabs[retained_slab_count++] = s;
+            ok = 0;
+        }
+    }
+    c.slabs.resize(retained_slab_count);
+
+    /* Cache lookup state is operational metadata, not ownership.  Once a
+     * release starts, discard it so no partially torn-down cache can serve a
+     * hit; retained slabs remain reachable through c.slabs for retry. */
+    c.free_slots.clear();
+    c.entries.clear();
+    c.index.clear();
+    c.allocated_slots = 0;
+    for (const rocm_cpu_moe_device_slab &s : c.slabs) {
+        if (UINT32_MAX - c.allocated_slots < s.slots) {
+            c.allocated_slots = UINT32_MAX;
+        } else {
+            c.allocated_slots += s.slots;
+        }
+    }
+    c.exec_entry_bases.clear();
+    c.source_ids.clear();
+    c.exec_ready = 0;
+    c.exec_eager_ready = 0;
+    c.exec_slot_ptrs = 0;
+
+    if (ok) c = rocm_cpu_moe_tier_cache();
+    return finish_release(ok);
+}
+
+static int rocm_cpu_moe_release_all(void) {
+    /* Quarantine the source before the first owner is touched.  Individual
+     * tiers may release successfully before a later tier or the host arena
+     * fails, so only a global flag can prevent the partially torn-down
+     * source from matching the unchanged fast path or serving new work. */
+    g_cpu_moe_release_pending = 1;
+    int ok = 1;
+    for (int tier = 0; tier < DS4_MAX_GPUS; tier++) {
+        if (!rocm_cpu_moe_tier_release(tier)) ok = 0;
+    }
+    if (!ok) return 0;
+    if (g_cpu_moe_host_arena) {
+        if (munlock(g_cpu_moe_host_arena,
+                    (size_t)g_cpu_moe_host_arena_bytes) != 0) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "CPU MoE arena munlock failed during release: %s\n",
+                    strerror(errno));
+        }
+        if (munmap(g_cpu_moe_host_arena,
+                   (size_t)g_cpu_moe_host_arena_bytes) != 0) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "CPU MoE arena unmap failed; retaining ownership: %s\n",
+                    strerror(errno));
+            return 0;
+        }
+    }
+    g_cpu_moe_host_arena = NULL;
+    g_cpu_moe_host_arena_bytes = 0;
+    if (g_moe_ssd_fd >= 0 && close(g_moe_ssd_fd) != 0) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "SSD expert descriptor close failed: %s\n",
+                strerror(errno));
+    }
+    g_moe_ssd_fd = -1;
+    g_cpu_moe_host_tables.clear();
+    g_cpu_moe_offload_finalized = 0;
+    memset(g_cpu_moe_cache_hits, 0, sizeof(g_cpu_moe_cache_hits));
+    memset(g_cpu_moe_cache_misses, 0, sizeof(g_cpu_moe_cache_misses));
+    memset(g_cpu_moe_h2d_bytes, 0, sizeof(g_cpu_moe_h2d_bytes));
+    g_cpu_moe_profile_calls = 0;
+    g_cpu_moe_profile_parallel_calls = 0;
+    g_cpu_moe_profile_readback_seconds = 0.0;
+    g_cpu_moe_profile_prepare_seconds = 0.0;
+    memset(g_cpu_moe_profile_rank, 0, sizeof(g_cpu_moe_profile_rank));
+    g_cpu_moe_profile_resident = rocm_cpu_moe_profile_resident_stats();
+    g_cpu_moe_profile_assignment =
+        rocm_cpu_moe_profile_assignment_stats();
+    memset(g_moe_q8_f16_cache_limit_per_tier, 0,
+           sizeof(g_moe_q8_f16_cache_limit_per_tier));
+    g_moe_q8_f16_cache_limit_tiers = 0;
+    g_cpu_moe_release_pending = 0;
+    return 1;
+}
+
+extern "C" int ds4_gpu_set_moe_expert_source(
+        ds4_gpu_moe_expert_source source,
+        const uint64_t *cache_bytes_per_tier,
+        uint32_t n_tiers) {
+    if (source < DS4_GPU_MOE_EXPERT_SOURCE_NONE ||
+        source > DS4_GPU_MOE_EXPERT_SOURCE_SSD ||
+        (source != DS4_GPU_MOE_EXPERT_SOURCE_NONE &&
+         (!cache_bytes_per_tier || n_tiers == 0 ||
+          n_tiers > DS4_MAX_GPUS))) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (source == DS4_GPU_MOE_EXPERT_SOURCE_NONE) {
+        const int ok = rocm_cpu_moe_release_all();
+        if (ok) {
+            g_moe_expert_source = DS4_GPU_MOE_EXPERT_SOURCE_NONE;
+            g_moe_cache_budget_tiers = 0;
+            memset(g_moe_cache_budget_per_tier, 0,
+                   sizeof(g_moe_cache_budget_per_tier));
+            g_cpu_moe_offload_enabled = 0;
+        }
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return ok;
+    }
+
+    int unchanged = !g_cpu_moe_release_pending &&
+        g_cpu_moe_offload_enabled &&
+        g_moe_expert_source == source &&
+        g_moe_cache_budget_tiers == n_tiers;
+    for (uint32_t tier = 0; unchanged && tier < n_tiers; tier++) {
+        unchanged = !g_cpu_moe_tier[tier].release_pending &&
+                    g_moe_cache_budget_per_tier[tier] ==
+                        cache_bytes_per_tier[tier];
+    }
+    if (unchanged) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 1;
+    }
+    if (!rocm_cpu_moe_release_all()) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    memset(g_moe_cache_budget_per_tier, 0,
+           sizeof(g_moe_cache_budget_per_tier));
+    memcpy(g_moe_cache_budget_per_tier, cache_bytes_per_tier,
+           (size_t)n_tiers * sizeof(cache_bytes_per_tier[0]));
+    g_moe_cache_budget_tiers = n_tiers;
+    g_moe_expert_source = source;
+    g_cpu_moe_offload_enabled = 1;
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+extern "C" int ds4_gpu_set_moe_q8_f16_cache_limits(
+        const uint64_t *cache_bytes_per_tier,
+        uint32_t n_tiers) {
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (g_cpu_moe_release_pending || !g_cpu_moe_offload_enabled ||
+        !cache_bytes_per_tier ||
+        n_tiers == 0 || n_tiers > DS4_MAX_GPUS ||
+        n_tiers != g_moe_cache_budget_tiers) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    memcpy(g_moe_q8_f16_cache_limit_per_tier,
+           cache_bytes_per_tier,
+           (size_t)n_tiers * sizeof(cache_bytes_per_tier[0]));
+    if (n_tiers < DS4_MAX_GPUS) {
+        memset(g_moe_q8_f16_cache_limit_per_tier + n_tiers, 0,
+               (DS4_MAX_GPUS - n_tiers) *
+                   sizeof(g_moe_q8_f16_cache_limit_per_tier[0]));
+    }
+    g_moe_q8_f16_cache_limit_tiers = n_tiers;
+    memset(g_q8_f16_budget_notice_printed, 0,
+           sizeof(g_q8_f16_budget_notice_printed));
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+extern "C" void ds4_gpu_set_cpu_moe_offload(bool enabled,
+                                               uint64_t cache_bytes_per_tier) {
+    uint64_t budgets[DS4_MAX_GPUS];
+    uint32_t n_tiers = g_n_gpus > 0 ? (uint32_t)g_n_gpus : 1u;
+    for (uint32_t tier = 0; tier < n_tiers; tier++) {
+        budgets[tier] = cache_bytes_per_tier;
+    }
+    if (!ds4_gpu_set_moe_expert_source(
+            enabled ? DS4_GPU_MOE_EXPERT_SOURCE_RAM
+                    : DS4_GPU_MOE_EXPERT_SOURCE_NONE,
+            enabled ? budgets : NULL,
+            enabled ? n_tiers : 0u)) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "failed to %s legacy CPU MoE RAM offload\n",
+                enabled ? "configure" : "disable");
+    }
+}
+
+extern "C" int ds4_gpu_moe_expert_source_register_table(
+        const ds4_gpu_stream_expert_table *table) {
+    if (!table || !table->model_map ||
+        table->n_total_expert == 0 || table->gate_expert_bytes == 0 ||
+        table->down_expert_bytes == 0) {
+        return 0;
+    }
+    uint64_t gate_bytes = 0;
+    uint64_t down_bytes = 0;
+    if (!cuda_u64_mul_checked(table->n_total_expert,
+                              table->gate_expert_bytes, &gate_bytes) ||
+        !cuda_u64_mul_checked(table->n_total_expert,
+                              table->down_expert_bytes, &down_bytes) ||
+        table->gate_offset > table->model_size ||
+        table->up_offset > table->model_size ||
+        table->down_offset > table->model_size ||
+        gate_bytes > table->model_size - table->gate_offset ||
+        gate_bytes > table->model_size - table->up_offset ||
+        down_bytes > table->model_size - table->down_offset) {
+        return 0;
+    }
+    uint64_t pair = 0;
+    uint64_t expert_bytes = 0;
+    if (!cuda_u64_mul_checked(2u, table->gate_expert_bytes, &pair) ||
+        !cuda_u64_add_checked(pair, table->down_expert_bytes,
+                              &expert_bytes)) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (g_cpu_moe_release_pending || !g_cpu_moe_offload_enabled ||
+        g_cpu_moe_offload_finalized ||
+        g_cpu_moe_host_tables.size() >= UINT32_MAX) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    for (const rocm_cpu_moe_host_table &old : g_cpu_moe_host_tables) {
+        if (old.table.model_map == table->model_map &&
+            old.table.layer == table->layer) {
+            const int same = old.table.gate_offset == table->gate_offset &&
+                old.table.up_offset == table->up_offset &&
+                old.table.down_offset == table->down_offset &&
+                old.table.n_total_expert == table->n_total_expert &&
+                old.table.gate_expert_bytes == table->gate_expert_bytes &&
+                old.table.down_expert_bytes == table->down_expert_bytes;
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return same;
+        }
+    }
+    rocm_cpu_moe_host_table h;
+    memset(&h, 0, sizeof(h));
+    h.table = *table;
+    h.expert_bytes = expert_bytes;
+    h.cache_id = (uint32_t)g_cpu_moe_host_tables.size();
+    g_cpu_moe_host_tables.push_back(h);
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+extern "C" int ds4_gpu_cpu_moe_offload_register_table(
+        const ds4_gpu_stream_expert_table *table) {
+    return ds4_gpu_moe_expert_source_register_table(table);
+}
+
+extern "C" int ds4_gpu_moe_expert_source_finalize(void) {
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (g_cpu_moe_release_pending) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    if (!g_cpu_moe_offload_enabled) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 1;
+    }
+    if (g_cpu_moe_offload_finalized) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 1;
+    }
+    if (g_cpu_moe_host_tables.empty()) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "%s expert source has no registered routed-expert tables\n",
+                rocm_moe_expert_source_name());
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+
+    const uint64_t expected_slot = g_cpu_moe_host_tables[0].expert_bytes;
+    for (rocm_cpu_moe_host_table &h : g_cpu_moe_host_tables) {
+        if (h.expert_bytes != expected_slot) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "%s expert source requires one expert size class "
+                    "(%llu != %llu bytes at layer %u)\n",
+                    rocm_moe_expert_source_name(),
+                    (unsigned long long)h.expert_bytes,
+                    (unsigned long long)expected_slot,
+                    h.table.layer);
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+    }
+
+    if (g_moe_expert_source == DS4_GPU_MOE_EXPERT_SOURCE_SSD) {
+        struct stat st;
+        const int fd_flags = g_model_fd >= 0
+            ? fcntl(g_model_fd, F_GETFL) : -1;
+        if (g_model_fd < 0 || fstat(g_model_fd, &st) != 0 ||
+            st.st_size <= 0 || fd_flags < 0 ||
+            (fd_flags & O_ACCMODE) == O_WRONLY) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "SSD expert source requires a valid open model fd\n");
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+        const uint64_t file_bytes = (uint64_t)st.st_size;
+        const void *const source_map =
+            g_cpu_moe_host_tables[0].table.model_map;
+        if (!source_map ||
+            (g_model_fd_host_base &&
+             source_map != g_model_fd_host_base)) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "SSD expert source model map does not match the model fd\n");
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+        for (rocm_cpu_moe_host_table &h : g_cpu_moe_host_tables) {
+            if (h.table.model_map != source_map ||
+                h.table.model_size > file_bytes) {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "SSD expert source layer %u has a mismatched model "
+                        "map or file range\n", h.table.layer);
+                pthread_mutex_unlock(&g_cpu_moe_mutex);
+                return 0;
+            }
+            h.arena_offset = 0;
+        }
+        const int source_fd = dup(g_model_fd);
+        if (source_fd < 0) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "SSD expert source could not retain the model fd: %s\n",
+                    strerror(errno));
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+        (void)fcntl(source_fd, F_SETFD, FD_CLOEXEC);
+        if (!g_model_fd_host_base) g_model_fd_host_base = source_map;
+        g_model_file_size = file_bytes;
+        g_moe_ssd_fd = source_fd;
+        g_cpu_moe_offload_finalized = 1;
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "SSD expert source ready: %zu routed layers, buffered "
+                "cache-miss pread into per-tier pinned staging; no full "
+                "RAM expert arena\n",
+                g_cpu_moe_host_tables.size());
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 1;
+    }
+    if (g_moe_expert_source != DS4_GPU_MOE_EXPERT_SOURCE_RAM) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+
+    uint64_t total = 0;
+    for (rocm_cpu_moe_host_table &h : g_cpu_moe_host_tables) {
+        const uint64_t aligned = rocm_cpu_moe_align_page(total);
+        uint64_t layer_bytes = 0;
+        if (aligned == 0 && total != 0) {
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+        total = aligned;
+        h.arena_offset = total;
+        if (!cuda_u64_mul_checked(h.table.n_total_expert,
+                                  h.expert_bytes, &layer_bytes) ||
+            !cuda_u64_add_checked(total, layer_bytes, &total)) {
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+    }
+    total = rocm_cpu_moe_align_page(total);
+    if (total == 0 || total > SIZE_MAX) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+
+    const uint64_t available = rocm_cpu_moe_mem_available();
+    const uint64_t reserve = 6ull * 1024ull * 1024ull * 1024ull;
+    if (available != 0 &&
+        (available <= reserve || total > available - reserve)) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "CPU MoE offload needs %.2f GiB locked RAM plus %.2f GiB "
+                "reserve, but only %.2f GiB is available\n",
+                (double)total / 1073741824.0,
+                (double)reserve / 1073741824.0,
+                (double)available / 1073741824.0);
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    struct rlimit lock_limit;
+    const int allow_unlocked =
+        getenv("DS4_CPU_MOE_ALLOW_UNLOCKED") != NULL;
+    if (!allow_unlocked &&
+        (getrlimit(RLIMIT_MEMLOCK, &lock_limit) != 0 ||
+         (lock_limit.rlim_cur != RLIM_INFINITY &&
+          (uint64_t)lock_limit.rlim_cur < total))) {
+        const double limit_mib =
+            getrlimit(RLIMIT_MEMLOCK, &lock_limit) == 0 &&
+            lock_limit.rlim_cur != RLIM_INFINITY
+                ? (double)lock_limit.rlim_cur / 1048576.0
+                : 0.0;
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "CPU MoE offload refuses an evictable arena: %.2f GiB must "
+                "be locked but RLIMIT_MEMLOCK is %.2f MiB. Raise memlock "
+                "(for example `ulimit -l unlimited`) before launch.\n",
+                (double)total / 1073741824.0,
+                limit_mib);
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+
+    void *arena = mmap(NULL, (size_t)total, PROT_READ | PROT_WRITE,
+                       MAP_PRIVATE | MAP_ANONYMOUS, -1, 0);
+    if (arena == MAP_FAILED) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "CPU MoE anonymous arena allocation failed (%.2f GiB): %s\n",
+                (double)total / 1073741824.0, strerror(errno));
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+#ifdef MADV_HUGEPAGE
+    (void)madvise(arena, (size_t)total, MADV_HUGEPAGE);
+#endif
+#ifdef MADV_DONTDUMP
+    (void)madvise(arena, (size_t)total, MADV_DONTDUMP);
+#endif
+    g_cpu_moe_host_arena = (char *)arena;
+    g_cpu_moe_host_arena_bytes = total;
+
+    const double started = cuda_wall_sec();
+    for (size_t ti = 0; ti < g_cpu_moe_host_tables.size(); ti++) {
+        rocm_cpu_moe_host_table &h = g_cpu_moe_host_tables[ti];
+        const ds4_gpu_stream_expert_table &t = h.table;
+        char *layer_dst = g_cpu_moe_host_arena + h.arena_offset;
+        for (uint32_t expert = 0; expert < t.n_total_expert; expert++) {
+            char *dst = layer_dst + (uint64_t)expert * h.expert_bytes;
+            const uint64_t gate_rel =
+                (uint64_t)expert * t.gate_expert_bytes;
+            const uint64_t down_rel =
+                (uint64_t)expert * t.down_expert_bytes;
+            memcpy(dst,
+                   (const char *)t.model_map + t.gate_offset + gate_rel,
+                   (size_t)t.gate_expert_bytes);
+            memcpy(dst + t.gate_expert_bytes,
+                   (const char *)t.model_map + t.up_offset + gate_rel,
+                   (size_t)t.gate_expert_bytes);
+            memcpy(dst + 2u * t.gate_expert_bytes,
+                   (const char *)t.model_map + t.down_offset + down_rel,
+                   (size_t)t.down_expert_bytes);
+        }
+        const uint64_t layer_bytes =
+            (uint64_t)t.n_total_expert * h.expert_bytes;
+        if (!allow_unlocked &&
+            mlock(layer_dst, (size_t)layer_bytes) != 0) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "locking CPU MoE layer %u failed after %.2f GiB: %s\n",
+                    t.layer,
+                    (double)h.arena_offset / 1073741824.0,
+                    strerror(errno));
+            rocm_cpu_moe_release_all();
+            g_cpu_moe_offload_enabled = 1;
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+        const uint64_t gate_table_bytes =
+            (uint64_t)t.n_total_expert * t.gate_expert_bytes;
+        const uint64_t down_table_bytes =
+            (uint64_t)t.n_total_expert * t.down_expert_bytes;
+        rocm_cpu_moe_drop_source_range(t.model_map, t.model_size,
+                                       t.gate_offset, gate_table_bytes);
+        rocm_cpu_moe_drop_source_range(t.model_map, t.model_size,
+                                       t.up_offset, gate_table_bytes);
+        rocm_cpu_moe_drop_source_range(t.model_map, t.model_size,
+                                       t.down_offset, down_table_bytes);
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "CPU MoE RAM arena layer %u/%zu resident (%.2f/%.2f GiB)\n",
+                t.layer,
+                g_cpu_moe_host_tables.size(),
+                (double)(h.arena_offset + layer_bytes) / 1073741824.0,
+                (double)total / 1073741824.0);
+    }
+    if (allow_unlocked) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "WARNING: CPU MoE arena is not locked because "
+                "DS4_CPU_MOE_ALLOW_UNLOCKED is set; swap I/O is possible\n");
+    }
+    g_cpu_moe_offload_finalized = 1;
+    fprintf(stderr,
+            DS4_GPU_LOG_PREFIX
+            "CPU MoE arena ready: %.2f GiB anonymous RAM, %zu layers, "
+            "startup copy %.2fs; routed-expert cache misses are staged from "
+            "anonymous %s RAM (model mapping/descriptor lifecycle unchanged)\n",
+            (double)total / 1073741824.0,
+            g_cpu_moe_host_tables.size(),
+            cuda_wall_sec() - started,
+            allow_unlocked ? "unlocked" : "locked");
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+extern "C" int ds4_gpu_cpu_moe_offload_finalize(void) {
+    return ds4_gpu_moe_expert_source_finalize();
+}
+
+static int rocm_cpu_moe_key_protected(
+        uint64_t key,
+        const std::vector<uint64_t> &protected_keys) {
+    for (uint64_t k : protected_keys) {
+        if (k == key) return 1;
+    }
+    return 0;
+}
+
+/* Expert staging does not use BLAS or generic tensor scratch.  Activate only
+ * the calling thread's physical HIP context so the two TP partners can drive
+ * their independent copy streams concurrently without racing the legacy
+ * process-global current-tier/BLAS aliases.  The graph thread restores its
+ * ordinary logical context after the fanout joins. */
+static int rocm_cpu_moe_activate_transfer_tier(int tier) {
+    if (tier < 0 || tier >= g_n_gpus) return 0;
+    return cuda_ok(cudaSetDevice(g_gpu[tier].device_id),
+                   "activate expert-transfer device");
+}
+
+static int rocm_cpu_moe_tier_init(int tier, uint64_t slot_bytes) {
+    if (g_cpu_moe_release_pending || tier < 0 || tier >= g_n_gpus ||
+        slot_bytes == 0) return 0;
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (c.release_pending) return 0;
+    if (c.slot_bytes != 0) {
+        return c.slot_bytes == slot_bytes && c.physical_device_valid &&
+               c.physical_device == g_gpu[tier].device_id;
+    }
+    if (!rocm_cpu_moe_activate_transfer_tier(tier)) return 0;
+    int physical = -1;
+    if (cudaGetDevice(&physical) != cudaSuccess ||
+        physical != g_gpu[tier].device_id) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    c.physical_device = physical;
+    c.physical_device_valid = 1;
+
+    if ((uint32_t)tier >= g_moe_cache_budget_tiers) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d has no configured %s expert-cache budget\n",
+                tier, rocm_moe_expert_source_name());
+        return 0;
+    }
+    uint64_t budget = g_moe_cache_budget_per_tier[tier];
+    if (budget == 0) {
+        size_t free_bytes = 0;
+        size_t total_bytes = 0;
+        if (cudaMemGetInfo(&free_bytes, &total_bytes) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        (void)total_bytes;
+        const uint64_t reserve = 3ull * 1024ull * 1024ull * 1024ull;
+        budget = (uint64_t)free_bytes > reserve
+            ? (uint64_t)free_bytes - reserve : 0;
+    }
+    /* The engine advertises a total dynamic-MoE budget.  Reserve transient
+     * compact/kernel workspace within it, and allocate that compact storage
+     * before persistent slabs grow toward the remaining bound. */
+    const uint64_t transient = DS4_GPU_MOE_TRANSIENT_RESERVE_BYTES;
+    const uint64_t persistent = budget > transient ? budget - transient : 0;
+    uint64_t slots64 = persistent / slot_bytes;
+    uint64_t registered_experts = 0;
+    for (const rocm_cpu_moe_host_table &h : g_cpu_moe_host_tables) {
+        if (registered_experts > UINT64_MAX - h.table.n_total_expert) {
+            return 0;
+        }
+        registered_experts += h.table.n_total_expert;
+    }
+    if (slots64 > registered_experts) slots64 = registered_experts;
+    if (slots64 > UINT32_MAX) slots64 = UINT32_MAX;
+    if (slots64 < DS4_ROCM_N_EXPERT_USED) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d %s expert cache budget %.2f GiB cannot hold %u "
+                "%.2f MiB experts after the 2.00 GiB transient reserve\n",
+                tier,
+                rocm_moe_expert_source_name(),
+                (double)budget / 1073741824.0,
+                (unsigned)DS4_ROCM_N_EXPERT_USED,
+                (double)slot_bytes / 1048576.0);
+        return 0;
+    }
+    c.budget_bytes = budget;
+    c.slot_bytes = slot_bytes;
+    c.max_slots = (uint32_t)slots64;
+    c.entries.reserve(c.max_slots);
+    c.index.reserve((size_t)c.max_slots * 2u);
+
+    for (rocm_cpu_moe_stage &s : c.stage) {
+        s.physical_device = physical;
+        if (cudaMallocHost(&s.host, (size_t)slot_bytes) != cudaSuccess ||
+            cudaStreamCreateWithFlags(&s.stream, cudaStreamNonBlocking) !=
+                cudaSuccess ||
+            cudaEventCreateWithFlags(&s.ready, cudaEventDisableTiming) !=
+                cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d %s expert double-buffer staging allocation "
+                    "failed\n",
+                    tier, rocm_moe_expert_source_name());
+            (void)cudaGetLastError();
+            if (!rocm_cpu_moe_tier_release(tier)) {
+                g_cpu_moe_release_pending = 1;
+            }
+            return 0;
+        }
+    }
+    c.stage_bytes = slot_bytes;
+    if (cudaEventCreateWithFlags(&c.last_use,
+                                 cudaEventDisableTiming) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d %s expert last-use event allocation failed\n",
+                tier, rocm_moe_expert_source_name());
+        (void)cudaGetLastError();
+        if (!rocm_cpu_moe_tier_release(tier)) {
+            g_cpu_moe_release_pending = 1;
+        }
+        return 0;
+    }
+    fprintf(stderr,
+            DS4_GPU_LOG_PREFIX
+            "tier %d %s expert cache: %.2f GiB budget, up to %u experts, "
+            "two %.2f MiB pinned staging buffers\n",
+            tier,
+            rocm_moe_expert_source_name(),
+            (double)budget / 1073741824.0,
+            c.max_slots,
+            (double)slot_bytes / 1048576.0);
+    return 1;
+}
+
+static int rocm_cpu_moe_slab_grow(int tier) {
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (c.allocated_slots >= c.max_slots) return 0;
+    uint32_t want = c.max_slots - c.allocated_slots;
+    if (want > 64u) want = 64u;
+    while (want != 0u) {
+        uint64_t bytes = 0;
+        if (!cuda_u64_mul_checked(want, c.slot_bytes, &bytes)) {
+            want >>= 1u;
+            continue;
+        }
+        void *base = NULL;
+        cudaError_t err = cudaMalloc(&base, (size_t)bytes);
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            want >>= 1u;
+            continue;
+        }
+        c.slabs.push_back({(char *)base, bytes, want,
+                           c.physical_device});
+        c.free_slots.reserve(c.free_slots.size() + want);
+        for (uint32_t i = 0; i < want; i++) {
+            c.free_slots.push_back((char *)base + (uint64_t)i * c.slot_bytes);
+        }
+        c.allocated_slots += want;
+        g_gpu[tier].used_bytes += (size_t)bytes;
+        return 1;
+    }
+    return 0;
+}
+
+static char *rocm_cpu_moe_slot_acquire(
+        int tier,
+        const std::vector<uint64_t> &protected_keys,
+        int *wait_last_use) {
+    if (!wait_last_use) return NULL;
+    *wait_last_use = 0;
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (c.free_slots.empty() && c.allocated_slots < c.max_slots) {
+        (void)rocm_cpu_moe_slab_grow(tier);
+    }
+    if (!c.free_slots.empty()) {
+        char *slot = c.free_slots.back();
+        c.free_slots.pop_back();
+        return slot;
+    }
+
+    size_t victim = SIZE_MAX;
+    uint64_t oldest = UINT64_MAX;
+    for (size_t i = 0; i < c.entries.size(); i++) {
+        if (rocm_cpu_moe_key_protected(c.entries[i].key,
+                                       protected_keys)) {
+            continue;
+        }
+        if (c.entries[i].last_used < oldest) {
+            oldest = c.entries[i].last_used;
+            victim = i;
+        }
+    }
+    if (victim == SIZE_MAX) return NULL;
+
+    /* The preceding routed kernel may still consume this slot.  The upload
+     * stream will wait on the cache's last-use event before overwriting it;
+     * do not device-synchronize here, because the current layer's independent
+     * shared expert may already be running on the default stream. */
+    *wait_last_use = c.last_use_recorded;
+    char *slot = c.entries[victim].base;
+    c.index.erase(c.entries[victim].key);
+    const size_t last = c.entries.size() - 1u;
+    if (victim != last) {
+        c.entries[victim] = c.entries[last];
+        c.index[c.entries[victim].key] = victim;
+    }
+    c.entries.pop_back();
+    return slot;
+}
+
+/* A replacement victim is removed from the lookup table before its new bytes
+ * are read or uploaded.  On a later failure, return the unpublished slot only
+ * after every possible prior consumer/copy is known complete.  Otherwise the
+ * slab remains the owner and the slot is deliberately quarantined until
+ * checked teardown; it must never silently disappear from both accounting and
+ * the reusable free list. */
+static int rocm_cpu_moe_recover_acquired_slot(
+        int tier,
+        rocm_cpu_moe_stage &stage,
+        char *slot,
+        int wait_last_use,
+        int stream_work_enqueued,
+        const char *what) {
+    if (!slot || tier < 0 || tier >= g_n_gpus) return 0;
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    cudaError_t sync_err = cudaSuccess;
+    if (stream_work_enqueued) {
+        sync_err = cudaStreamSynchronize(stage.stream);
+    } else if (wait_last_use) {
+        sync_err = c.last_use
+            ? cudaEventSynchronize(c.last_use)
+            : cudaErrorInvalidValue;
+    }
+    if (sync_err == cudaSuccess) {
+        c.free_slots.push_back(slot);
+        return 1;
+    }
+    fprintf(stderr,
+            DS4_GPU_LOG_PREFIX
+            "tier %d %s expert slot recovery after %s failed: %s; "
+            "slot quarantined\n",
+            tier, rocm_moe_expert_source_name(),
+            what ? what : "upload failure", cudaGetErrorString(sync_err));
+    (void)cudaGetLastError();
+    c.release_pending = 1;
+    g_cpu_moe_release_pending = 1;
+    return 0;
+}
+
+static int rocm_cpu_moe_mark_exec_inflight(int tier) {
+    if (tier < 0 || tier >= g_n_gpus) return 0;
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (!c.last_use || !c.physical_device_valid ||
+        !ds4_rocm_activate_device_context(tier)) {
+        return 0;
+    }
+    const cudaError_t err = cudaEventRecord(c.last_use, 0);
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d expert last-use event record failed: %s\n",
+                tier, cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        c.release_pending = 1;
+        g_cpu_moe_release_pending = 1;
+        return 0;
+    }
+    c.last_use_recorded = 1;
+    return 1;
+}
+
+static int rocm_cpu_moe_aux_reserve_rollback_records(
+        rocm_cpu_moe_tier_cache &c, size_t additional) {
+    if (additional > SIZE_MAX - c.orphan_aux.size()) return 0;
+    try {
+        c.orphan_aux.reserve(c.orphan_aux.size() + additional);
+    } catch (...) {
+        return 0;
+    }
+    return 1;
+}
+
+static int rocm_cpu_moe_aux_alloc(
+        int tier, void **ptr, uint64_t bytes) {
+    if (!ptr || tier < 0 || tier >= g_n_gpus || bytes == 0 ||
+        bytes > SIZE_MAX || bytes > SIZE_MAX - g_gpu[tier].used_bytes) {
+        return 0;
+    }
+    *ptr = NULL;
+    const cudaError_t err = cudaMalloc(ptr, (size_t)bytes);
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    g_gpu[tier].used_bytes += (size_t)bytes;
+    return 1;
+}
+
+/* Roll back an unpublished auxiliary allocation.  Callers reserve enough
+ * orphan_aux capacity before allocating, so a failed cudaFree can always be
+ * recorded without another allocation. */
+static void rocm_cpu_moe_aux_rollback(
+        int tier, void *ptr, uint64_t bytes) {
+    if (!ptr) return;
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    const cudaError_t err = cudaFree(ptr);
+    if (err == cudaSuccess) {
+        if (bytes > g_gpu[tier].used_bytes) abort();
+        g_gpu[tier].used_bytes -= (size_t)bytes;
+        return;
+    }
+    (void)cudaGetLastError();
+    try {
+        c.orphan_aux.push_back({ptr, bytes, c.physical_device});
+    } catch (...) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "FATAL: cannot retain unpublished tier %d expert owner\n",
+                tier);
+        abort();
+    }
+    c.release_pending = 1;
+    g_cpu_moe_release_pending = 1;
+}
+
+static int rocm_cpu_moe_aux_release_active(
+        int tier, void *ptr, uint64_t bytes, const char *what) {
+    if (!ptr) return 1;
+    const cudaError_t err = cudaFree(ptr);
+    if (err != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d old expert %s free failed: %s; retaining owner\n",
+                tier, what ? what : "auxiliary",
+                cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        g_cpu_moe_tier[tier].release_pending = 1;
+        g_cpu_moe_release_pending = 1;
+        return 0;
+    }
+    if (bytes > g_gpu[tier].used_bytes) abort();
+    g_gpu[tier].used_bytes -= (size_t)bytes;
+    return 1;
+}
+
+static int rocm_cpu_moe_ensure_compact(
+        int tier,
+        uint64_t gate_bytes,
+        uint64_t down_bytes,
+        uint64_t selected_bytes) {
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    const int grow_gate = c.compact_gate_bytes < gate_bytes;
+    const int grow_down = c.compact_down_bytes < down_bytes;
+    const int grow_selected = c.selected_capacity < selected_bytes;
+    if (!grow_gate && !grow_down && !grow_selected) return 1;
+
+    if (!rocm_cpu_moe_aux_reserve_rollback_records(c, 4u)) return 0;
+    char *new_gate = NULL;
+    char *new_up = NULL;
+    char *new_down = NULL;
+    int32_t *new_selected = NULL;
+    int allocated = 1;
+    if (grow_gate) {
+        allocated = rocm_cpu_moe_aux_alloc(
+                        tier, (void **)&new_gate, gate_bytes) &&
+                    rocm_cpu_moe_aux_alloc(
+                        tier, (void **)&new_up, gate_bytes);
+    }
+    if (allocated && grow_down) {
+        allocated = rocm_cpu_moe_aux_alloc(
+            tier, (void **)&new_down, down_bytes);
+    }
+    if (allocated && grow_selected) {
+        allocated = rocm_cpu_moe_aux_alloc(
+            tier, (void **)&new_selected, selected_bytes);
+    }
+    if (!allocated || cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
+        rocm_cpu_moe_aux_rollback(tier, new_gate, gate_bytes);
+        rocm_cpu_moe_aux_rollback(tier, new_up, gate_bytes);
+        rocm_cpu_moe_aux_rollback(tier, new_down, down_bytes);
+        rocm_cpu_moe_aux_rollback(tier, new_selected, selected_bytes);
+        return 0;
+    }
+
+    int old_released = 1;
+    if (grow_gate && c.compact_gate) {
+        if (rocm_cpu_moe_aux_release_active(
+                    tier, c.compact_gate, c.compact_gate_bytes,
+                    "compact gate")) {
+            c.compact_gate = NULL;
+        } else {
+            old_released = 0;
+        }
+    }
+    if (grow_gate && c.compact_up) {
+        if (rocm_cpu_moe_aux_release_active(
+                    tier, c.compact_up, c.compact_gate_bytes,
+                    "compact up")) {
+            c.compact_up = NULL;
+        } else {
+            old_released = 0;
+        }
+    }
+    if (grow_down && c.compact_down) {
+        if (rocm_cpu_moe_aux_release_active(
+                    tier, c.compact_down, c.compact_down_bytes,
+                    "compact down")) {
+            c.compact_down = NULL;
+        } else {
+            old_released = 0;
+        }
+    }
+    if (grow_selected && c.selected_ids) {
+        if (rocm_cpu_moe_aux_release_active(
+                    tier, c.selected_ids, c.selected_capacity,
+                    "selected IDs")) {
+            c.selected_ids = NULL;
+        } else {
+            old_released = 0;
+        }
+    }
+    if (!old_released) {
+        rocm_cpu_moe_aux_rollback(tier, new_gate, gate_bytes);
+        rocm_cpu_moe_aux_rollback(tier, new_up, gate_bytes);
+        rocm_cpu_moe_aux_rollback(tier, new_down, down_bytes);
+        rocm_cpu_moe_aux_rollback(tier, new_selected, selected_bytes);
+        return 0;
+    }
+    if (grow_gate) {
+        c.compact_gate = new_gate;
+        c.compact_up = new_up;
+        c.compact_gate_bytes = gate_bytes;
+    }
+    if (grow_down) {
+        c.compact_down = new_down;
+        c.compact_down_bytes = down_bytes;
+    }
+    if (grow_selected) {
+        c.selected_ids = new_selected;
+        c.selected_capacity = selected_bytes;
+    }
+    return 1;
+}
+
+/* Decode keeps each selected expert in its persistent LRU slot.  A tiny
+ * pointer table lets the routed kernels address those slots directly instead
+ * of copying gate/up/down into a contiguous transient image every token.  The
+ * explicit =0 rollback is useful for output parity and performance bisects;
+ * multi-token execution deliberately retains the contiguous batch path. */
+static int rocm_cpu_moe_decode_slot_ptrs_enabled(uint32_t n_tokens) {
+    const char *env = getenv("DS4_ROCM_CPU_MOE_SLOT_PTRS");
+    return n_tokens == 1u && (!env || strcmp(env, "0") != 0);
+}
+
+static int rocm_cpu_moe_ensure_decode_slot_ptrs(
+        int tier,
+        uint64_t pointer_count,
+        uint64_t selected_bytes) {
+    if (tier < 0 || tier >= g_n_gpus || pointer_count == 0u ||
+        pointer_count > SIZE_MAX / (3u * sizeof(char *)) ||
+        selected_bytes > SIZE_MAX) {
+        return 0;
+    }
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    const int grow_ptrs = c.slot_ptr_capacity < pointer_count;
+    const int grow_selected = c.selected_capacity < selected_bytes;
+    if (!grow_ptrs && !grow_selected) return 1;
+
+    if (!rocm_cpu_moe_aux_reserve_rollback_records(c, 2u)) return 0;
+    const uint64_t ptr_bytes =
+        3u * pointer_count * sizeof(char *);
+    const char **new_ptrs = NULL;
+    int32_t *new_selected = NULL;
+    int allocated = 1;
+    if (grow_ptrs) {
+        allocated = rocm_cpu_moe_aux_alloc(
+            tier, (void **)&new_ptrs, ptr_bytes);
+    }
+    if (allocated && grow_selected) {
+        allocated = rocm_cpu_moe_aux_alloc(
+            tier, (void **)&new_selected, selected_bytes);
+    }
+    if (!allocated || cudaDeviceSynchronize() != cudaSuccess) {
+        (void)cudaGetLastError();
+        rocm_cpu_moe_aux_rollback(tier, (void *)new_ptrs, ptr_bytes);
+        rocm_cpu_moe_aux_rollback(tier, new_selected, selected_bytes);
+        return 0;
+    }
+    int old_released = 1;
+    if (grow_ptrs) {
+        if (c.slot_ptrs) {
+            const uint64_t old_bytes =
+                3u * c.slot_ptr_capacity * sizeof(char *);
+            if (rocm_cpu_moe_aux_release_active(
+                        tier, (void *)c.slot_ptrs, old_bytes,
+                        "decode pointer table")) {
+                c.slot_ptrs = NULL;
+            } else {
+                old_released = 0;
+            }
+        }
+    }
+    if (grow_selected && c.selected_ids) {
+        if (rocm_cpu_moe_aux_release_active(
+                    tier, c.selected_ids, c.selected_capacity,
+                    "selected IDs")) {
+            c.selected_ids = NULL;
+        } else {
+            old_released = 0;
+        }
+    }
+    if (!old_released) {
+        rocm_cpu_moe_aux_rollback(tier, (void *)new_ptrs, ptr_bytes);
+        rocm_cpu_moe_aux_rollback(tier, new_selected, selected_bytes);
+        return 0;
+    }
+    if (grow_ptrs) {
+        c.slot_ptrs = new_ptrs;
+        c.slot_ptr_capacity = pointer_count;
+    }
+    if (grow_selected) {
+        c.selected_ids = new_selected;
+        c.selected_capacity = selected_bytes;
+    }
+    return 1;
+}
+
+/* Batch CPU-MoE TP divides each row's six routing positions 3/3, matching
+ * decode.  Keep the packed position halves out of the general kernel scratch:
+ * routed_moe_launch reuses that scratch while these tensors remain live. */
+static int rocm_cpu_moe_ensure_owned_pairs(
+        int tier,
+        uint64_t pairs,
+        ds4_gpu_tensor *selected,
+        ds4_gpu_tensor *weights) {
+    if (tier < 0 || tier >= g_n_gpus || pairs == 0 ||
+        pairs > SIZE_MAX / sizeof(float) || !selected || !weights ||
+        !ds4_rocm_activate_device_context(tier)) {
+        return 0;
+    }
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (c.owned_pair_capacity < pairs) {
+        if (!rocm_cpu_moe_aux_reserve_rollback_records(c, 2u)) return 0;
+        const uint64_t selected_bytes = pairs * sizeof(int32_t);
+        const uint64_t weights_bytes = pairs * sizeof(float);
+        int32_t *new_selected = NULL;
+        float *new_weights = NULL;
+        int allocated = rocm_cpu_moe_aux_alloc(
+            tier, (void **)&new_selected, selected_bytes);
+        if (allocated) {
+            allocated = rocm_cpu_moe_aux_alloc(
+                tier, (void **)&new_weights, weights_bytes);
+        }
+        if (!allocated || cudaDeviceSynchronize() != cudaSuccess) {
+            (void)cudaGetLastError();
+            rocm_cpu_moe_aux_rollback(
+                tier, new_selected, selected_bytes);
+            rocm_cpu_moe_aux_rollback(
+                tier, new_weights, weights_bytes);
+            return 0;
+        }
+        int old_released = 1;
+        const uint64_t old_selected_bytes =
+            c.owned_pair_capacity * sizeof(int32_t);
+        const uint64_t old_weights_bytes =
+            c.owned_pair_capacity * sizeof(float);
+        if (c.owned_selected) {
+            if (rocm_cpu_moe_aux_release_active(
+                        tier, c.owned_selected, old_selected_bytes,
+                        "owned selected IDs")) {
+                c.owned_selected = NULL;
+            } else {
+                old_released = 0;
+            }
+        }
+        if (c.owned_weights) {
+            if (rocm_cpu_moe_aux_release_active(
+                        tier, c.owned_weights, old_weights_bytes,
+                        "owned route weights")) {
+                c.owned_weights = NULL;
+            } else {
+                old_released = 0;
+            }
+        }
+        if (!old_released) {
+            rocm_cpu_moe_aux_rollback(
+                tier, new_selected, selected_bytes);
+            rocm_cpu_moe_aux_rollback(
+                tier, new_weights, weights_bytes);
+            return 0;
+        }
+        c.owned_selected = new_selected;
+        c.owned_weights = new_weights;
+        c.owned_pair_capacity = pairs;
+    }
+    selected->ptr = c.owned_selected;
+    selected->bytes = pairs * sizeof(int32_t);
+    selected->owner = 0;
+    selected->device_id = tier;
+    weights->ptr = c.owned_weights;
+    weights->bytes = pairs * sizeof(float);
+    weights->owner = 0;
+    weights->device_id = tier;
+    return 1;
+}
+
+static int rocm_cpu_moe_prepare_from_ids(
+        const rocm_cpu_moe_host_table *host,
+        const int32_t *ids,
+        uint32_t n_tokens,
+        uint32_t n_selected,
+        int tier,
+        int slot_ptr_decode) {
+    if (!host || !ids || n_tokens == 0 || n_selected == 0 ||
+        tier < 0 || tier >= g_n_gpus) {
+        return 0;
+    }
+    const uint64_t pair_count = (uint64_t)n_tokens * n_selected;
+    if (pair_count > SIZE_MAX / sizeof(int32_t)) return 0;
+    if (!rocm_cpu_moe_activate_transfer_tier(tier) ||
+        !rocm_cpu_moe_tier_init(tier, host->expert_bytes)) {
+        return 0;
+    }
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    const ds4_gpu_stream_expert_table &table = host->table;
+    /* Compact buffers are reused in place.  A failed refill must never make
+     * a previous execution descriptor look valid for partially overwritten
+     * weights. */
+    c.exec_ready = 0;
+    c.exec_eager_ready = 0;
+    c.exec_slot_ptrs = 0;
+    c.exec_original_rank_count = 0;
+    c.exec_home_rank_mask = 0;
+    c.exec_cache_aware_assignment = 0;
+    memset(&c.exec_weights_tensor, 0, sizeof(c.exec_weights_tensor));
+    c.exec_entry_bases.clear();
+
+    std::vector<int32_t> unique;
+    std::vector<int32_t> remapped((size_t)pair_count);
+    int32_t slot_by_expert[DS4_ROCM_MAX_N_EXPERT];
+    for (uint32_t i = 0; i < DS4_ROCM_MAX_N_EXPERT; i++) {
+        slot_by_expert[i] = -1;
+    }
+    for (uint64_t i = 0; i < pair_count; i++) {
+        const int32_t expert = ids[i];
+        if (expert < 0) {
+            remapped[(size_t)i] = -1;
+            continue;
+        }
+        if ((uint32_t)expert >= table.n_total_expert ||
+            (uint32_t)expert >= DS4_ROCM_MAX_N_EXPERT) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "%s expert source selected expert %d is outside layer "
+                    "%u table\n",
+                    rocm_moe_expert_source_name(), expert, table.layer);
+            return 0;
+        }
+        int32_t compact = slot_by_expert[(uint32_t)expert];
+        if (compact < 0) {
+            compact = (int32_t)unique.size();
+            slot_by_expert[(uint32_t)expert] = compact;
+            unique.push_back(expert);
+        }
+        remapped[(size_t)i] = compact;
+    }
+    if (unique.size() > c.max_slots) return 0;
+
+    /* Reserve execution metadata before persistent expert slabs.  Decode only
+     * needs remapped IDs and three pointer banks; batch/prefill retains the
+     * contiguous compact image used by its existing kernels. */
+    const uint64_t compact_count = unique.empty() ? 1u : unique.size();
+    slot_ptr_decode = slot_ptr_decode &&
+        rocm_cpu_moe_decode_slot_ptrs_enabled(n_tokens);
+    uint64_t compact_gate_bytes = 0;
+    uint64_t compact_down_bytes = 0;
+    if (slot_ptr_decode) {
+        if (!rocm_cpu_moe_ensure_decode_slot_ptrs(
+                    tier, compact_count,
+                    pair_count * sizeof(int32_t))) {
+            return 0;
+        }
+    } else {
+        if (!cuda_u64_mul_checked(compact_count,
+                                  table.gate_expert_bytes,
+                                  &compact_gate_bytes) ||
+            !cuda_u64_mul_checked(compact_count,
+                                  table.down_expert_bytes,
+                                  &compact_down_bytes) ||
+            !rocm_cpu_moe_ensure_compact(
+                    tier, compact_gate_bytes, compact_down_bytes,
+                    pair_count * sizeof(int32_t))) {
+            return 0;
+        }
+    }
+
+    std::vector<uint64_t> protected_keys;
+    protected_keys.reserve(unique.size());
+    for (int32_t expert : unique) {
+        protected_keys.push_back(((uint64_t)host->cache_id << 32u) |
+                                 (uint32_t)expert);
+    }
+    std::vector<char *> entry_bases(unique.size());
+    uint32_t stage_index = 0;
+    struct pending_expert_upload {
+        int valid;
+        rocm_cpu_moe_device_entry entry;
+    } pending_upload[2] = {};
+
+    /* An expert becomes a cache hit only after its async H2D copy has
+     * completed successfully.  Publishing at enqueue time lets an async
+     * copy error leave a partial slot in c.index, so a retry can consume
+     * corrupt weights.  Two stages still overlap; each stage is committed
+     * when it must be reused and the final pair is committed together. */
+    auto complete_stage_upload = [&](uint32_t si) -> int {
+        rocm_cpu_moe_stage &stage = c.stage[si];
+        if (stage.pending) {
+            const cudaError_t err = cudaEventSynchronize(stage.ready);
+            if (err != cudaSuccess) {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d %s expert upload completion failed: %s; "
+                        "slot quarantined\n",
+                        tier, rocm_moe_expert_source_name(),
+                        cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                /* Keep pending set so cleanup/retry will synchronize the
+                 * owning stream again.  The unpublished slot remains owned
+                 * by its slab but is deliberately not reusable. */
+                pending_upload[si].valid = 0;
+                return 0;
+            }
+            stage.pending = 0;
+        }
+        if (pending_upload[si].valid) {
+            const rocm_cpu_moe_device_entry entry =
+                pending_upload[si].entry;
+            c.entries.push_back(entry);
+            c.index[entry.key] = c.entries.size() - 1u;
+            g_cpu_moe_cache_misses[tier]++;
+            g_cpu_moe_h2d_bytes[tier] += host->expert_bytes;
+            pending_upload[si].valid = 0;
+        }
+        return 1;
+    };
+    auto complete_all_uploads = [&]() -> int {
+        int ok = 1;
+        for (uint32_t si = 0; si < 2u; si++) {
+            if (!complete_stage_upload(si)) ok = 0;
+        }
+        return ok;
+    };
+
+    for (size_t u = 0; u < unique.size(); u++) {
+        const uint64_t key = protected_keys[u];
+        auto found = c.index.find(key);
+        if (found != c.index.end()) {
+            rocm_cpu_moe_device_entry &entry = c.entries[found->second];
+            entry_bases[u] = entry.base;
+            entry.last_used = ++c.clock;
+            g_cpu_moe_cache_hits[tier]++;
+            continue;
+        }
+
+        int wait_last_use = 0;
+        char *slot = rocm_cpu_moe_slot_acquire(
+                tier, protected_keys, &wait_last_use);
+        if (!slot) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d %s expert cache cannot acquire an expert slot\n",
+                    tier, rocm_moe_expert_source_name());
+            (void)complete_all_uploads();
+            return 0;
+        }
+        const uint32_t si = stage_index++ & 1u;
+        rocm_cpu_moe_stage &stage = c.stage[si];
+        if (!complete_stage_upload(si)) {
+            (void)rocm_cpu_moe_recover_acquired_slot(
+                tier, stage, slot, wait_last_use, 0,
+                "prior stage completion failure");
+            (void)complete_all_uploads();
+            return 0;
+        }
+        if (wait_last_use) {
+#ifdef __HIP_PLATFORM_AMD__
+            const cudaError_t wait_err = hipStreamWaitEvent(
+                    stage.stream, c.last_use, 0);
+#else
+            const cudaError_t wait_err = cudaStreamWaitEvent(
+                    stage.stream, c.last_use, 0);
+#endif
+            if (wait_err != cudaSuccess) {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d expert eviction ordering failed: %s\n",
+                        tier, cudaGetErrorString(wait_err));
+                (void)cudaGetLastError();
+                (void)rocm_cpu_moe_recover_acquired_slot(
+                    tier, stage, slot, wait_last_use, 0,
+                    "last-use wait failure");
+                (void)complete_all_uploads();
+                return 0;
+            }
+        }
+        const uint64_t expert = (uint32_t)unique[u];
+        if (g_moe_expert_source == DS4_GPU_MOE_EXPERT_SOURCE_RAM) {
+            if (!g_cpu_moe_host_arena) {
+                (void)rocm_cpu_moe_recover_acquired_slot(
+                    tier, stage, slot, wait_last_use, wait_last_use,
+                    "missing RAM source");
+                (void)complete_all_uploads();
+                return 0;
+            }
+            const char *source = g_cpu_moe_host_arena + host->arena_offset +
+                expert * host->expert_bytes;
+            memcpy(stage.host, source, (size_t)host->expert_bytes);
+        } else if (g_moe_expert_source ==
+                   DS4_GPU_MOE_EXPERT_SOURCE_SSD) {
+            const uint64_t gate_rel = expert * table.gate_expert_bytes;
+            const uint64_t down_rel = expert * table.down_expert_bytes;
+            char *stage_bytes = (char *)stage.host;
+            errno = 0;
+            if (g_moe_ssd_fd < 0 ||
+                !cuda_pread_full(g_moe_ssd_fd, stage_bytes,
+                                 table.gate_expert_bytes,
+                                 table.gate_offset + gate_rel) ||
+                !cuda_pread_full(g_moe_ssd_fd,
+                                 stage_bytes + table.gate_expert_bytes,
+                                 table.gate_expert_bytes,
+                                 table.up_offset + gate_rel) ||
+                !cuda_pread_full(
+                    g_moe_ssd_fd,
+                    stage_bytes + 2u * table.gate_expert_bytes,
+                    table.down_expert_bytes,
+                    table.down_offset + down_rel)) {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d SSD expert cache pread failed for layer "
+                        "%u expert %llu: %s\n",
+                        tier, table.layer,
+                        (unsigned long long)expert,
+                        errno ? strerror(errno) : "unexpected EOF");
+                (void)rocm_cpu_moe_recover_acquired_slot(
+                    tier, stage, slot, wait_last_use, wait_last_use,
+                    "SSD pread failure");
+                (void)complete_all_uploads();
+                return 0;
+            }
+        } else {
+            (void)rocm_cpu_moe_recover_acquired_slot(
+                tier, stage, slot, wait_last_use, wait_last_use,
+                "invalid expert source");
+            (void)complete_all_uploads();
+            return 0;
+        }
+        cudaError_t err = cudaMemcpyAsync(slot,
+                                          stage.host,
+                                          (size_t)host->expert_bytes,
+                                          cudaMemcpyHostToDevice,
+                                          stage.stream);
+        if (err == cudaSuccess) err = cudaEventRecord(stage.ready,
+                                                       stage.stream);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d %s expert upload failed: %s\n",
+                    tier, rocm_moe_expert_source_name(),
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            (void)rocm_cpu_moe_recover_acquired_slot(
+                tier, stage, slot, wait_last_use, 1,
+                "H2D upload failure");
+            (void)complete_all_uploads();
+            return 0;
+        }
+        stage.pending = 1;
+        pending_upload[si].valid = 1;
+        pending_upload[si].entry = {key, slot, ++c.clock};
+        entry_bases[u] = slot;
+    }
+
+    if (!complete_all_uploads()) return 0;
+    if (slot_ptr_decode) {
+        std::vector<const char *> gate_ptrs((size_t)compact_count, NULL);
+        std::vector<const char *> up_ptrs((size_t)compact_count, NULL);
+        std::vector<const char *> down_ptrs((size_t)compact_count, NULL);
+        for (size_t u = 0; u < unique.size(); u++) {
+            gate_ptrs[u] = entry_bases[u];
+            up_ptrs[u] =
+                entry_bases[u] + table.gate_expert_bytes;
+            down_ptrs[u] =
+                entry_bases[u] + 2u * table.gate_expert_bytes;
+        }
+        const size_t pointer_bytes =
+            (size_t)compact_count * sizeof(const char *);
+        cudaError_t err = cudaMemcpyAsync(
+                c.slot_ptrs, gate_ptrs.data(), pointer_bytes,
+                cudaMemcpyHostToDevice, 0);
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                    c.slot_ptrs + c.slot_ptr_capacity,
+                    up_ptrs.data(), pointer_bytes,
+                    cudaMemcpyHostToDevice, 0);
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                    c.slot_ptrs + 2u * c.slot_ptr_capacity,
+                    down_ptrs.data(), pointer_bytes,
+                    cudaMemcpyHostToDevice, 0);
+        }
+        if (err == cudaSuccess) {
+            err = cudaMemcpyAsync(
+                    c.selected_ids, remapped.data(),
+                    (size_t)pair_count * sizeof(int32_t),
+                    cudaMemcpyHostToDevice, 0);
+        }
+        if (err != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        c.selected_tensor.ptr = c.selected_ids;
+    } else {
+        for (size_t u = 0; u < unique.size(); u++) {
+            const char *base = entry_bases[u];
+            cudaError_t err = cudaMemcpyAsync(
+                    c.compact_gate + (uint64_t)u * table.gate_expert_bytes,
+                    base,
+                    (size_t)table.gate_expert_bytes,
+                    cudaMemcpyDeviceToDevice,
+                    0);
+            if (err == cudaSuccess) {
+                err = cudaMemcpyAsync(
+                        c.compact_up + (uint64_t)u * table.gate_expert_bytes,
+                        base + table.gate_expert_bytes,
+                        (size_t)table.gate_expert_bytes,
+                        cudaMemcpyDeviceToDevice,
+                        0);
+            }
+            if (err == cudaSuccess) {
+                err = cudaMemcpyAsync(
+                        c.compact_down + (uint64_t)u * table.down_expert_bytes,
+                        base + 2u * table.gate_expert_bytes,
+                        (size_t)table.down_expert_bytes,
+                        cudaMemcpyDeviceToDevice,
+                        0);
+            }
+            if (err != cudaSuccess) {
+                (void)cudaGetLastError();
+                return 0;
+            }
+        }
+        if (cudaMemcpyAsync(c.selected_ids,
+                            remapped.data(),
+                            (size_t)pair_count * sizeof(int32_t),
+                            cudaMemcpyHostToDevice,
+                            0) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        c.selected_tensor.ptr = c.selected_ids;
+    }
+    c.selected_tensor.bytes = pair_count * sizeof(int32_t);
+    c.selected_tensor.owner = 0;
+    c.selected_tensor.device_id = tier;
+    c.source_ids.assign(ids, ids + pair_count);
+    c.exec_layer = table.layer;
+    c.exec_cache_id = host->cache_id;
+    c.exec_tokens = n_tokens;
+    c.exec_selected = n_selected;
+    c.exec_unique = (uint32_t)compact_count;
+    c.exec_entry_bases = entry_bases;
+    c.exec_entry_bases.resize((size_t)compact_count, NULL);
+    c.exec_slot_ptrs = slot_ptr_decode;
+    c.exec_ready = 1;
+    return 1;
+}
+
+static int rocm_cpu_moe_ids_have_cache_miss(
+        const rocm_cpu_moe_host_table *host,
+        const int32_t *ids,
+        uint32_t count,
+        int tier) {
+    if (!host || !ids || tier < 0 || tier >= g_n_gpus) return 1;
+    const rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (c.slot_bytes == 0 || c.release_pending) return 1;
+    for (uint32_t i = 0; i < count; i++) {
+        if (ids[i] < 0) continue;
+        const uint64_t key = ((uint64_t)host->cache_id << 32u) |
+                             (uint32_t)ids[i];
+        if (c.index.find(key) == c.index.end()) return 1;
+    }
+    return 0;
+}
+
+static void rocm_cpu_moe_profile_add(uint64_t *value, uint64_t add) {
+    if (!value) return;
+    *value = add > UINT64_MAX - *value ? UINT64_MAX : *value + add;
+}
+
+/* Called only while g_cpu_moe_mutex is held and before either tier is
+ * prepared.  Looking up the already-built cache indices is observational:
+ * it neither advances LRU clocks nor changes replacement order. */
+static void rocm_cpu_moe_profile_note_ranks(
+        const rocm_cpu_moe_host_table *host,
+        const int32_t *ids,
+        uint32_t n_selected,
+        uint32_t home_count,
+        int home_tier,
+        int peer_tier) {
+    if (!host || !ids || home_tier < 0 || home_tier >= g_n_gpus ||
+        peer_tier < 0 || peer_tier >= g_n_gpus) {
+        return;
+    }
+    const rocm_cpu_moe_tier_cache &home = g_cpu_moe_tier[home_tier];
+    const rocm_cpu_moe_tier_cache &peer = g_cpu_moe_tier[peer_tier];
+    const uint32_t ranks =
+        n_selected < DS4_ROCM_CPU_MOE_COORDINATOR_SELECTED_MAX
+        ? n_selected : DS4_ROCM_CPU_MOE_COORDINATOR_SELECTED_MAX;
+    for (uint32_t rank = 0; rank < ranks; rank++) {
+        const int32_t expert = ids[rank];
+        if (expert < 0 || (uint32_t)expert >= host->table.n_total_expert) {
+            continue;
+        }
+        const uint64_t key = ((uint64_t)host->cache_id << 32u) |
+                             (uint32_t)expert;
+        const int on_home = home.index.find(key) != home.index.end();
+        const int on_peer = peer.index.find(key) != peer.index.end();
+        const int assigned_home = rank < home_count;
+        const int on_assigned = assigned_home ? on_home : on_peer;
+        const int on_other = assigned_home ? on_peer : on_home;
+        rocm_cpu_moe_profile_rank_stats &s = g_cpu_moe_profile_rank[rank];
+        rocm_cpu_moe_profile_add(&s.samples, 1u);
+        if (on_assigned) {
+            rocm_cpu_moe_profile_add(&s.assigned_hits, 1u);
+        } else if (on_other) {
+            rocm_cpu_moe_profile_add(
+                    &s.assigned_miss_other_hit, 1u);
+        } else {
+            rocm_cpu_moe_profile_add(&s.miss_neither, 1u);
+        }
+        if (on_home && on_peer) {
+            rocm_cpu_moe_profile_add(&s.both, 1u);
+        } else if (on_home) {
+            rocm_cpu_moe_profile_add(&s.home_only, 1u);
+        } else if (on_peer) {
+            rocm_cpu_moe_profile_add(&s.peer_only, 1u);
+        }
+    }
+}
+
+struct rocm_cpu_moe_profile_assignment_score {
+    uint32_t home_misses;
+    uint32_t peer_misses;
+    uint32_t total_misses;
+    uint32_t max_tier_misses;
+    uint32_t home_mask;
+};
+
+static uint32_t rocm_cpu_moe_profile_mask_popcount(uint32_t mask) {
+    uint32_t count = 0;
+    while (mask != 0) {
+        count += mask & 1u;
+        mask >>= 1u;
+    }
+    return count;
+}
+
+/* Score the actual unique expert uploads implied by an original-rank mask.
+ * Repeated ranks assigned to one tier share one cache lookup/upload, just as
+ * rocm_cpu_moe_prepare_from_ids compacts them before staging. */
+static rocm_cpu_moe_profile_assignment_score
+rocm_cpu_moe_profile_score_assignment(
+        const rocm_cpu_moe_host_table *host,
+        const int32_t ids[DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS],
+        uint32_t home_mask,
+        int home_tier,
+        int peer_tier) {
+    rocm_cpu_moe_profile_assignment_score score = {};
+    score.home_mask = home_mask;
+    const rocm_cpu_moe_tier_cache &home = g_cpu_moe_tier[home_tier];
+    const rocm_cpu_moe_tier_cache &peer = g_cpu_moe_tier[peer_tier];
+    for (uint32_t rank = 0;
+         rank < DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS; rank++) {
+        const int32_t expert = ids[rank];
+        if (expert < 0) continue;
+        const int assigned_home = (home_mask & (1u << rank)) != 0;
+        int duplicate = 0;
+        for (uint32_t previous = 0; previous < rank; previous++) {
+            if (ids[previous] != expert) continue;
+            const int previous_home =
+                (home_mask & (1u << previous)) != 0;
+            if (previous_home == assigned_home) {
+                duplicate = 1;
+                break;
+            }
+        }
+        if (duplicate) continue;
+        const uint64_t key = ((uint64_t)host->cache_id << 32u) |
+                             (uint32_t)expert;
+        const rocm_cpu_moe_tier_cache &assigned =
+            assigned_home ? home : peer;
+        if (assigned.index.find(key) != assigned.index.end()) continue;
+        if (assigned_home) {
+            score.home_misses++;
+        } else {
+            score.peer_misses++;
+        }
+    }
+    score.total_misses = score.home_misses + score.peer_misses;
+    score.max_tier_misses = score.home_misses > score.peer_misses
+        ? score.home_misses : score.peer_misses;
+    return score;
+}
+
+static int rocm_cpu_moe_profile_score_better_total_first(
+        const rocm_cpu_moe_profile_assignment_score &candidate,
+        const rocm_cpu_moe_profile_assignment_score &current) {
+    return candidate.total_misses < current.total_misses ||
+        (candidate.total_misses == current.total_misses &&
+         candidate.max_tier_misses < current.max_tier_misses);
+}
+
+static int rocm_cpu_moe_profile_score_better_max_first(
+        const rocm_cpu_moe_profile_assignment_score &candidate,
+        const rocm_cpu_moe_profile_assignment_score &current) {
+    return candidate.max_tier_misses < current.max_tier_misses ||
+        (candidate.max_tier_misses == current.max_tier_misses &&
+         candidate.total_misses < current.total_misses);
+}
+
+static int rocm_cpu_moe_cache_aware_assignment_enabled(void) {
+    const char *env = getenv("DS4_ROCM_CPU_MOE_CACHE_AWARE_ASSIGNMENT");
+    return !env || strcmp(env, "0") != 0;
+}
+
+static rocm_cpu_moe_profile_assignment_score
+rocm_cpu_moe_choose_balanced_assignment_max_first(
+        const rocm_cpu_moe_host_table *host,
+        const int32_t *ids,
+        int home_tier,
+        int peer_tier) {
+    rocm_cpu_moe_profile_assignment_score best =
+        rocm_cpu_moe_profile_score_assignment(
+                host, ids, 0x07u, home_tier, peer_tier);
+    for (uint32_t mask = 0;
+         mask < (1u << DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS);
+         mask++) {
+        if (rocm_cpu_moe_profile_mask_popcount(mask) != 3u) continue;
+        const rocm_cpu_moe_profile_assignment_score candidate =
+            rocm_cpu_moe_profile_score_assignment(
+                    host, ids, mask, home_tier, peer_tier);
+        if (rocm_cpu_moe_profile_score_better_max_first(candidate, best)) {
+            best = candidate;
+        }
+    }
+    return best;
+}
+
+static void rocm_cpu_moe_profile_note_assignment_policy(
+        rocm_cpu_moe_profile_assignment_policy_stats *stats,
+        const rocm_cpu_moe_profile_assignment_score &fixed,
+        const rocm_cpu_moe_profile_assignment_score &selected,
+        int total_first) {
+    if (!stats) return;
+    rocm_cpu_moe_profile_add(
+            &stats->selected_total_misses, selected.total_misses);
+    rocm_cpu_moe_profile_add(
+            &stats->selected_max_tier_misses,
+            selected.max_tier_misses);
+    const int improved = total_first
+        ? rocm_cpu_moe_profile_score_better_total_first(selected, fixed)
+        : rocm_cpu_moe_profile_score_better_max_first(selected, fixed);
+    if (!improved) return;
+    rocm_cpu_moe_profile_add(&stats->improved_calls, 1u);
+    const uint32_t fixed_primary = total_first
+        ? fixed.total_misses : fixed.max_tier_misses;
+    const uint32_t selected_primary = total_first
+        ? selected.total_misses : selected.max_tier_misses;
+    rocm_cpu_moe_profile_add(
+            &stats->primary_misses_saved,
+            fixed_primary - selected_primary);
+}
+
+/* Simulate cache-aware ownership without touching cache clocks, entries,
+ * source reads, or the production fixed 3/3 split.  The two whole-half
+ * candidates preserve the current reduction groups.  The arbitrary oracle
+ * deterministically enumerates all C(6,3)=20 balanced masks.  Each family
+ * keeps independent total-first/max-second and max-first/total-second
+ * optima; exact ties retain the fixed 0x07 mask. */
+static void rocm_cpu_moe_profile_note_assignments(
+        const rocm_cpu_moe_host_table *host,
+        const int32_t *ids,
+        uint32_t n_selected,
+        int home_tier,
+        int peer_tier) {
+    if (!host || !ids ||
+        n_selected != DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS ||
+        home_tier < 0 || home_tier >= g_n_gpus ||
+        peer_tier < 0 || peer_tier >= g_n_gpus ||
+        home_tier == peer_tier) {
+        return;
+    }
+    for (uint32_t rank = 0;
+         rank < DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS; rank++) {
+        if (ids[rank] >= 0 &&
+            (uint32_t)ids[rank] >= host->table.n_total_expert) {
+            return;
+        }
+    }
+
+    const uint32_t fixed_mask = 0x07u;
+    const uint32_t swapped_mask = 0x38u;
+    const rocm_cpu_moe_profile_assignment_score fixed =
+        rocm_cpu_moe_profile_score_assignment(
+                host, ids, fixed_mask, home_tier, peer_tier);
+    const rocm_cpu_moe_profile_assignment_score swapped =
+        rocm_cpu_moe_profile_score_assignment(
+                host, ids, swapped_mask, home_tier, peer_tier);
+    rocm_cpu_moe_profile_assignment_score whole_total = fixed;
+    rocm_cpu_moe_profile_assignment_score whole_max = fixed;
+    if (rocm_cpu_moe_profile_score_better_total_first(
+                swapped, whole_total)) {
+        whole_total = swapped;
+    }
+    if (rocm_cpu_moe_profile_score_better_max_first(swapped, whole_max)) {
+        whole_max = swapped;
+    }
+
+    rocm_cpu_moe_profile_assignment_score arbitrary_total = fixed;
+    rocm_cpu_moe_profile_assignment_score arbitrary_max = fixed;
+    uint32_t candidate_count = 0;
+    for (uint32_t mask = 0;
+         mask < (1u << DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS);
+         mask++) {
+        if (rocm_cpu_moe_profile_mask_popcount(mask) != 3u) continue;
+        candidate_count++;
+        const rocm_cpu_moe_profile_assignment_score candidate =
+            rocm_cpu_moe_profile_score_assignment(
+                    host, ids, mask, home_tier, peer_tier);
+        if (rocm_cpu_moe_profile_score_better_total_first(
+                    candidate, arbitrary_total)) {
+            arbitrary_total = candidate;
+        }
+        if (rocm_cpu_moe_profile_score_better_max_first(
+                    candidate, arbitrary_max)) {
+            arbitrary_max = candidate;
+        }
+    }
+    if (candidate_count != 20u) return;
+
+    rocm_cpu_moe_profile_assignment_stats &stats =
+        g_cpu_moe_profile_assignment;
+    rocm_cpu_moe_profile_add(&stats.samples, 1u);
+    rocm_cpu_moe_profile_add(
+            &stats.fixed_home_misses, fixed.home_misses);
+    rocm_cpu_moe_profile_add(
+            &stats.fixed_peer_misses, fixed.peer_misses);
+    rocm_cpu_moe_profile_add(
+            &stats.fixed_total_misses, fixed.total_misses);
+    rocm_cpu_moe_profile_add(
+            &stats.fixed_max_tier_misses, fixed.max_tier_misses);
+    rocm_cpu_moe_profile_note_assignment_policy(
+            &stats.whole_total_first, fixed, whole_total, 1);
+    rocm_cpu_moe_profile_note_assignment_policy(
+            &stats.whole_max_first, fixed, whole_max, 0);
+    rocm_cpu_moe_profile_note_assignment_policy(
+            &stats.arbitrary_total_first, fixed, arbitrary_total, 1);
+    rocm_cpu_moe_profile_note_assignment_policy(
+            &stats.arbitrary_max_first, fixed, arbitrary_max, 0);
+}
+
+static uint64_t rocm_cpu_moe_profile_duplicate_key_bytes(uint64_t key) {
+    const uint64_t cache_id = key >> 32u;
+    if (cache_id < g_cpu_moe_host_tables.size()) {
+        return g_cpu_moe_host_tables[(size_t)cache_id].expert_bytes;
+    }
+    return 0;
+}
+
+/* Sample the post-prepare resident sets while g_cpu_moe_mutex is held.  A
+ * duplicate byte is one redundant resident copy, not both physical copies:
+ * this is the amount of extra unique-cache capacity duplicate placement
+ * consumes. */
+static void rocm_cpu_moe_profile_note_resident(
+        int home_tier, int peer_tier) {
+    if (home_tier < 0 || home_tier >= g_n_gpus ||
+        peer_tier < 0 || peer_tier >= g_n_gpus) {
+        return;
+    }
+    const rocm_cpu_moe_tier_cache &home = g_cpu_moe_tier[home_tier];
+    const rocm_cpu_moe_tier_cache &peer = g_cpu_moe_tier[peer_tier];
+    const std::unordered_map<uint64_t, size_t> *small = &home.index;
+    const std::unordered_map<uint64_t, size_t> *large = &peer.index;
+    if (small->size() > large->size()) {
+        const std::unordered_map<uint64_t, size_t> *tmp = small;
+        small = large;
+        large = tmp;
+    }
+    uint64_t intersection = 0;
+    uint64_t duplicate_bytes = 0;
+    for (const auto &entry : *small) {
+        if (large->find(entry.first) == large->end()) continue;
+        rocm_cpu_moe_profile_add(&intersection, 1u);
+        rocm_cpu_moe_profile_add(
+                &duplicate_bytes,
+                rocm_cpu_moe_profile_duplicate_key_bytes(entry.first));
+    }
+    const uint64_t home_count = (uint64_t)home.index.size();
+    const uint64_t peer_count = (uint64_t)peer.index.size();
+    uint64_t resident_total = home_count;
+    rocm_cpu_moe_profile_add(&resident_total, peer_count);
+    const uint64_t resident_union = resident_total >= intersection
+        ? resident_total - intersection : 0;
+
+    rocm_cpu_moe_profile_resident_stats &s =
+        g_cpu_moe_profile_resident;
+    rocm_cpu_moe_profile_add(&s.samples, 1u);
+    rocm_cpu_moe_profile_add(&s.intersection_sum, intersection);
+    rocm_cpu_moe_profile_add(&s.union_sum, resident_union);
+    rocm_cpu_moe_profile_add(&s.duplicate_bytes_sum, duplicate_bytes);
+    if (intersection > s.intersection_max) {
+        s.intersection_max = intersection;
+    }
+    if (resident_union > s.union_max) s.union_max = resident_union;
+    if (duplicate_bytes > s.duplicate_bytes_max) {
+        s.duplicate_bytes_max = duplicate_bytes;
+    }
+    s.intersection_final = intersection;
+    s.union_final = resident_union;
+    s.duplicate_bytes_final = duplicate_bytes;
+}
+
+struct rocm_cpu_moe_prepare_job {
+    const rocm_cpu_moe_host_table *host;
+    const int32_t *ids;
+    uint32_t n_tokens;
+    uint32_t n_selected;
+    int tier;
+    int slot_ptr_decode;
+    int result;
+};
+
+__global__ static void rocm_cpu_moe_gather_rank_weights3_kernel(
+        uint32_t *dst,
+        const uint32_t *src,
+        uint32_t rank0,
+        uint32_t rank1,
+        uint32_t rank2) {
+    const uint32_t slot = threadIdx.x;
+    if (slot >= 3u) return;
+    const uint32_t rank = slot == 0u ? rank0
+        : (slot == 1u ? rank1 : rank2);
+    dst[slot] = src[rank];
+}
+
+static void *rocm_cpu_moe_prepare_job_main(void *opaque) {
+    rocm_cpu_moe_prepare_job *job =
+        (rocm_cpu_moe_prepare_job *)opaque;
+    job->result = rocm_cpu_moe_prepare_from_ids(
+            job->host, job->ids, job->n_tokens, job->n_selected,
+            job->tier, job->slot_ptr_decode);
+    return NULL;
+}
+
+static int rocm_cpu_moe_prepare_assignment_weights(
+        rocm_cpu_moe_tier_cache *cache,
+        int tier,
+        const ds4_gpu_tensor *source_weights,
+        uint32_t n_selected,
+        const ds4_gpu_tensor **weights_exec) {
+    if (!cache || !source_weights || !weights_exec ||
+        cache->exec_original_rank_count != n_selected ||
+        n_selected != 3u || !cache->exec_slot_ptrs ||
+        rocm_tensor_tier(source_weights) != tier ||
+        source_weights->bytes <
+            DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS * sizeof(float)) {
+        return 0;
+    }
+    ds4_gpu_tensor ignored_selected;
+    ds4_gpu_tensor gathered_weights;
+    memset(&ignored_selected, 0, sizeof(ignored_selected));
+    memset(&gathered_weights, 0, sizeof(gathered_weights));
+    if (!rocm_cpu_moe_ensure_owned_pairs(
+                tier, n_selected,
+                &ignored_selected, &gathered_weights)) {
+        return 0;
+    }
+    for (uint32_t slot = 0; slot < n_selected; slot++) {
+        if (cache->exec_original_rank[slot] >=
+            DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS) {
+            return 0;
+        }
+    }
+    rocm_cpu_moe_gather_rank_weights3_kernel<<<1, 32>>>(
+            (uint32_t *)gathered_weights.ptr,
+            (const uint32_t *)source_weights->ptr,
+            cache->exec_original_rank[0],
+            cache->exec_original_rank[1],
+            cache->exec_original_rank[2]);
+    if (!cuda_ok(cudaGetLastError(),
+                 "CPU MoE assigned route-weight gather")) {
+        return 0;
+    }
+    cache->exec_weights_tensor = gathered_weights;
+    *weights_exec = &cache->exec_weights_tensor;
+    return 1;
+}
+
+/* Returns 0 when CPU offload is disabled, 1 when the override is ready and
+ * -1 for a hard offload failure. */
+static int rocm_cpu_moe_prepare_exec(
+        const void *model_map,
+        uint32_t layer,
+        uint64_t gate_offset,
+        uint64_t up_offset,
+        uint64_t down_offset,
+        uint64_t gate_expert_bytes,
+        uint64_t down_expert_bytes,
+        const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
+        uint32_t n_tokens,
+        uint32_t n_selected,
+        int allow_slot_ptrs,
+        const ds4_gpu_tensor **selected_exec,
+        const ds4_gpu_tensor **weights_exec,
+        const char **gate_w,
+        const char **up_w,
+        const char **down_w,
+        const char ***gate_slot_ptrs,
+        const char ***up_slot_ptrs,
+        const char ***down_slot_ptrs,
+        uint32_t *compact_experts,
+        int *cache_assigned_slots) {
+    if (!g_cpu_moe_offload_enabled) return 0;
+    if (g_cpu_moe_release_pending || !g_cpu_moe_offload_finalized ||
+        !selected || !weights || !selected_exec || !weights_exec ||
+        !gate_w || !up_w || !down_w || !gate_slot_ptrs || !up_slot_ptrs ||
+        !down_slot_ptrs || !compact_experts || !cache_assigned_slots) {
+        return -1;
+    }
+    *weights_exec = weights;
+    *cache_assigned_slots = 0;
+    *gate_w = NULL;
+    *up_w = NULL;
+    *down_w = NULL;
+    *gate_slot_ptrs = NULL;
+    *up_slot_ptrs = NULL;
+    *down_slot_ptrs = NULL;
+    const uint64_t count = (uint64_t)n_tokens * n_selected;
+    const int want_slot_ptrs = allow_slot_ptrs &&
+        rocm_cpu_moe_decode_slot_ptrs_enabled(n_tokens);
+    const int tier = rocm_tensor_tier(selected);
+    if (tier < 0 || tier >= g_n_gpus ||
+        count > SIZE_MAX / sizeof(int32_t) ||
+        selected->bytes < count * sizeof(int32_t) ||
+        !ds4_rocm_activate_device_context(tier)) {
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (g_cpu_moe_release_pending) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return -1;
+    }
+    const rocm_cpu_moe_host_table *host = rocm_cpu_moe_find_table(
+            model_map, layer, gate_offset, up_offset, down_offset,
+            gate_expert_bytes, down_expert_bytes);
+    if (!host) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "%s expert source layer %u was not registered before "
+                "finalization\n",
+                rocm_moe_expert_source_name(), layer);
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return -1;
+    }
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (c.exec_eager_ready && c.exec_ready &&
+        c.exec_layer == layer && c.exec_cache_id == host->cache_id &&
+        c.exec_tokens == n_tokens && c.exec_selected == n_selected &&
+        c.exec_slot_ptrs == want_slot_ptrs) {
+        c.exec_eager_ready = 0;
+        *selected_exec = &c.selected_tensor;
+        if (c.exec_cache_aware_assignment) {
+            if (!rocm_cpu_moe_prepare_assignment_weights(
+                        &c, tier, weights, n_selected, weights_exec)) {
+                pthread_mutex_unlock(&g_cpu_moe_mutex);
+                return -1;
+            }
+            *cache_assigned_slots = 1;
+        }
+        if (c.exec_slot_ptrs) {
+            *gate_slot_ptrs = c.slot_ptrs;
+            *up_slot_ptrs = c.slot_ptrs + c.slot_ptr_capacity;
+            *down_slot_ptrs = c.slot_ptrs + 2u * c.slot_ptr_capacity;
+        } else {
+            *gate_w = c.compact_gate;
+            *up_w = c.compact_up;
+            *down_w = c.compact_down;
+        }
+        *compact_experts = c.exec_unique;
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 1;
+    }
+    if (c.exec_cache_aware_assignment && n_tokens == 1u &&
+        n_selected == 3u &&
+        selected->bytes >=
+            DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS * sizeof(int32_t) &&
+        weights->bytes >=
+            DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS * sizeof(float)) {
+        /* A cache-aware descriptor is single-use.  Falling through would
+         * reread the fixed first three caller IDs and silently pair them with
+         * the wrong original-rank weights. */
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return -1;
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+
+    std::vector<int32_t> ids((size_t)count);
+    if (cudaMemcpy(ids.data(), selected->ptr,
+                   (size_t)count * sizeof(int32_t),
+                   cudaMemcpyDeviceToHost) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return -1;
+    }
+
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (g_cpu_moe_release_pending) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return -1;
+    }
+    host = rocm_cpu_moe_find_table(
+            model_map, layer, gate_offset, up_offset, down_offset,
+            gate_expert_bytes, down_expert_bytes);
+    if (!host) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return -1;
+    }
+    rocm_cpu_moe_tier_cache &ready = g_cpu_moe_tier[tier];
+    const int cached = ready.exec_ready && ready.exec_layer == layer &&
+        ready.exec_cache_id == host->cache_id &&
+        ready.exec_tokens == n_tokens && ready.exec_selected == n_selected &&
+        ready.exec_slot_ptrs == want_slot_ptrs &&
+        ready.source_ids == ids;
+    const int ok = cached || rocm_cpu_moe_prepare_from_ids(
+            host, ids.data(), n_tokens, n_selected, tier, want_slot_ptrs);
+    if (ok) {
+        ready.exec_eager_ready = 0;
+        *selected_exec = &ready.selected_tensor;
+        if (ready.exec_slot_ptrs) {
+            *gate_slot_ptrs = ready.slot_ptrs;
+            *up_slot_ptrs = ready.slot_ptrs + ready.slot_ptr_capacity;
+            *down_slot_ptrs = ready.slot_ptrs + 2u * ready.slot_ptr_capacity;
+        } else {
+            *gate_w = ready.compact_gate;
+            *up_w = ready.compact_up;
+            *down_w = ready.compact_down;
+        }
+        *compact_experts = ready.exec_unique;
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return ok ? 1 : -1;
+}
+
+static int rocm_cpu_moe_offload_prepare_selected_impl(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor *selected,
+        uint32_t n_tokens,
+        uint32_t n_selected,
+        int home_tier,
+        int partner_tier,
+        uint64_t selected_event,
+        int request_cache_aware_assignment,
+        uint32_t *home_rank_mask_out,
+        int *cache_aware_assignment_active_out) {
+    if (home_rank_mask_out) *home_rank_mask_out = 0x07u;
+    if (cache_aware_assignment_active_out) {
+        *cache_aware_assignment_active_out = 0;
+    }
+    if (!g_cpu_moe_offload_enabled) return 1;
+    if (g_cpu_moe_release_pending || !g_cpu_moe_offload_finalized ||
+        !table || !selected ||
+        n_tokens == 0 || n_selected == 0 ||
+        home_tier < 0 || home_tier >= g_n_gpus ||
+        partner_tier < 0 || partner_tier >= g_n_gpus) {
+        return 0;
+    }
+    /* Decode uses the graph's top-k position split: first half on the home
+     * tier, second half on the partner.  Stage both halves immediately after
+     * routing so their RAM/H2D work can overlap the shared expert.  Batch EP
+     * has a different ownership contract and prepares inside its owned call. */
+    if (n_tokens != 1u || n_selected < 2u) return 1;
+    if (n_selected > DS4_ROCM_CPU_MOE_COORDINATOR_SELECTED_MAX) return 0;
+    const int profile_prepare =
+        getenv("DS4_ROCM_CPU_MOE_PROFILE") != NULL;
+    const double profile_started = profile_prepare ? cuda_wall_sec() : 0.0;
+    if (!ds4_rocm_activate_device_context(home_tier)) return 0;
+    std::vector<int32_t> ids_storage(n_selected);
+    int32_t *ids = ids_storage.data();
+    if (selected_event != 0) {
+        if (!ds4_gpu_tensor_read_after_selected_event(
+                    selected, 0, ids,
+                    (uint64_t)n_selected * sizeof(int32_t),
+                    selected_event, "dynamic MoE selected IDs")) {
+            return 0;
+        }
+    } else {
+        if (cudaMemcpy(ids, selected->ptr,
+                       (size_t)n_selected * sizeof(int32_t),
+                       cudaMemcpyDeviceToHost) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+    }
+    const double profile_readback_done =
+        profile_prepare ? cuda_wall_sec() : 0.0;
+    const uint32_t home_count = n_selected / 2u;
+    const uint32_t peer_count = n_selected - home_count;
+    if (home_count > DS4_ROCM_N_EXPERT_USED ||
+        peer_count > DS4_ROCM_N_EXPERT_USED) {
+        return 0;
+    }
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (g_cpu_moe_release_pending) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    const rocm_cpu_moe_host_table *host = rocm_cpu_moe_find_table(
+            table->model_map, table->layer, table->gate_offset,
+            table->up_offset, table->down_offset,
+            table->gate_expert_bytes, table->down_expert_bytes);
+    if (!host) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    if (profile_prepare) {
+        rocm_cpu_moe_profile_note_ranks(
+                host, ids, n_selected, home_count,
+                home_tier, partner_tier);
+        rocm_cpu_moe_profile_note_assignments(
+                host, ids, n_selected, home_tier, partner_tier);
+    }
+    const int cache_aware_assignment =
+        request_cache_aware_assignment &&
+        rocm_cpu_moe_cache_aware_assignment_enabled() &&
+        rocm_cpu_moe_decode_slot_ptrs_enabled(1u) &&
+        n_selected == DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS &&
+        home_count == 3u && peer_count == 3u &&
+        home_tier != partner_tier;
+    uint32_t home_rank_mask = 0x07u;
+    int32_t assigned_home_ids[3] = {0, 0, 0};
+    int32_t assigned_peer_ids[3] = {0, 0, 0};
+    uint32_t assigned_home_ranks[3] = {0, 1, 2};
+    uint32_t assigned_peer_ranks[3] = {3, 4, 5};
+    const int32_t *home_ids = ids;
+    const int32_t *peer_ids = ids + home_count;
+    if (cache_aware_assignment) {
+        const rocm_cpu_moe_profile_assignment_score selected_assignment =
+            rocm_cpu_moe_choose_balanced_assignment_max_first(
+                    host, ids, home_tier, partner_tier);
+        home_rank_mask = selected_assignment.home_mask;
+        uint32_t home_slot = 0;
+        uint32_t peer_slot = 0;
+        for (uint32_t rank = 0;
+             rank < DS4_ROCM_CPU_MOE_PROFILE_ASSIGNMENT_RANKS; rank++) {
+            if ((home_rank_mask & (1u << rank)) != 0) {
+                assigned_home_ids[home_slot] = ids[rank];
+                assigned_home_ranks[home_slot++] = rank;
+            } else {
+                assigned_peer_ids[peer_slot] = ids[rank];
+                assigned_peer_ranks[peer_slot++] = rank;
+            }
+        }
+        if (home_slot != 3u || peer_slot != 3u) {
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+        home_ids = assigned_home_ids;
+        peer_ids = assigned_peer_ids;
+    }
+    const int cache_aware_assignment_applied =
+        cache_aware_assignment && home_rank_mask != 0x07u;
+    const char *parallel_env =
+        getenv("DS4_ROCM_CPU_MOE_PARALLEL_TIERS");
+    const int parallel_requested =
+        (!parallel_env || strcmp(parallel_env, "0") != 0) &&
+        home_tier != partner_tier;
+    const int parallel_misses = parallel_requested &&
+        rocm_cpu_moe_ids_have_cache_miss(
+                host, home_ids, home_count, home_tier) &&
+        rocm_cpu_moe_ids_have_cache_miss(
+                host, peer_ids,
+                peer_count, partner_tier);
+
+    rocm_cpu_moe_prepare_job peer_job = {
+        host, peer_ids, 1u, peer_count,
+        partner_tier, 1, 0
+    };
+    pthread_t peer_thread = {};
+    int peer_started = 0;
+    if (parallel_misses) {
+        const int thread_err = pthread_create(
+                &peer_thread, NULL,
+                rocm_cpu_moe_prepare_job_main, &peer_job);
+        if (thread_err == 0) {
+            peer_started = 1;
+        } else {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "parallel partner expert staging unavailable: %s; "
+                    "using serialized staging\n",
+                    strerror(thread_err));
+        }
+    }
+
+    const int home_ok = rocm_cpu_moe_prepare_from_ids(
+            host, home_ids, 1u, home_count, home_tier, 1);
+    int peer_ok = 0;
+    if (peer_started) {
+        const int join_err = pthread_join(peer_thread, NULL);
+        if (join_err == 0) {
+            peer_ok = peer_job.result;
+        } else {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "FATAL: parallel partner expert staging join failed: %s\n",
+                    strerror(join_err));
+            /* A successfully created but unjoinable worker may still own a
+             * tier cache and HIP stream.  Continuing into teardown would make
+             * that ownership race unrepresentable, so fail closed. */
+            abort();
+        }
+    } else if (home_ok) {
+        peer_ok = rocm_cpu_moe_prepare_from_ids(
+                host, peer_ids, 1u, peer_count,
+                partner_tier, 1);
+    }
+    int ok = home_ok && peer_ok;
+    if (home_ok) {
+        rocm_cpu_moe_tier_cache &home_cache =
+            g_cpu_moe_tier[home_tier];
+        home_cache.exec_cache_aware_assignment =
+            cache_aware_assignment_applied;
+        home_cache.exec_original_rank_count = home_count;
+        home_cache.exec_home_rank_mask = home_rank_mask;
+        memcpy(home_cache.exec_original_rank,
+               assigned_home_ranks,
+               home_count * sizeof(assigned_home_ranks[0]));
+        g_cpu_moe_tier[home_tier].exec_eager_ready = 1;
+        if (peer_ok) {
+            rocm_cpu_moe_tier_cache &peer_cache =
+                g_cpu_moe_tier[partner_tier];
+            peer_cache.exec_cache_aware_assignment =
+                cache_aware_assignment_applied;
+            peer_cache.exec_original_rank_count = peer_count;
+            peer_cache.exec_home_rank_mask = home_rank_mask;
+            memcpy(peer_cache.exec_original_rank,
+                   assigned_peer_ranks,
+                   peer_count * sizeof(assigned_peer_ranks[0]));
+            g_cpu_moe_tier[partner_tier].exec_eager_ready = 1;
+        }
+    }
+    if (!ok) {
+        g_cpu_moe_tier[home_tier].exec_eager_ready = 0;
+        g_cpu_moe_tier[partner_tier].exec_eager_ready = 0;
+    }
+    if (profile_prepare) {
+        rocm_cpu_moe_profile_note_resident(home_tier, partner_tier);
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    (void)ds4_rocm_activate_device_context(home_tier);
+    if (profile_prepare) {
+        const double profile_done = cuda_wall_sec();
+        g_cpu_moe_profile_calls++;
+        if (peer_started) g_cpu_moe_profile_parallel_calls++;
+        g_cpu_moe_profile_readback_seconds +=
+            profile_readback_done - profile_started;
+        g_cpu_moe_profile_prepare_seconds +=
+            profile_done - profile_readback_done;
+    }
+    if (ok && cache_aware_assignment_applied) {
+        if (home_rank_mask_out) *home_rank_mask_out = home_rank_mask;
+        if (cache_aware_assignment_active_out) {
+            *cache_aware_assignment_active_out = 1;
+        }
+    }
+    return ok;
+}
+
+extern "C" int ds4_gpu_cpu_moe_offload_prepare_selected(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor *selected,
+        uint32_t n_tokens,
+        uint32_t n_selected,
+        int home_tier,
+        int partner_tier) {
+    return rocm_cpu_moe_offload_prepare_selected_impl(
+            table, selected, n_tokens, n_selected,
+            home_tier, partner_tier, 0, 0, NULL, NULL);
+}
+
+extern "C" int ds4_gpu_cpu_moe_offload_prepare_selected_after_event(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor *selected,
+        uint32_t n_tokens,
+        uint32_t n_selected,
+        int home_tier,
+        int partner_tier,
+        uint64_t selected_event) {
+    if (selected_event == 0) return 0;
+    return rocm_cpu_moe_offload_prepare_selected_impl(
+            table, selected, n_tokens, n_selected,
+            home_tier, partner_tier, selected_event, 0, NULL, NULL);
+}
+
+extern "C" int ds4_gpu_cpu_moe_offload_prepare_selected_assigned(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor *selected,
+        uint32_t n_tokens,
+        uint32_t n_selected,
+        int home_tier,
+        int partner_tier,
+        uint64_t selected_event,
+        uint32_t *home_rank_mask,
+        int *cache_aware_assignment_active) {
+    return rocm_cpu_moe_offload_prepare_selected_impl(
+            table, selected, n_tokens, n_selected,
+            home_tier, partner_tier, selected_event, 1,
+            home_rank_mask, cache_aware_assignment_active);
+}
+
+/* Internal observability hook used by the live ROCm cache regression test.
+ * Keep it out of the backend-neutral API: these counters describe this
+ * implementation's expert LRU rather than an engine contract. */
+extern "C" int ds4_rocm_cpu_moe_offload_stats(
+        int tier,
+        uint64_t *hits,
+        uint64_t *misses,
+        uint64_t *h2d_bytes,
+        uint32_t *resident) {
+    if (tier < 0 || tier >= g_n_gpus) return 0;
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (hits) *hits = g_cpu_moe_cache_hits[tier];
+    if (misses) *misses = g_cpu_moe_cache_misses[tier];
+    if (h2d_bytes) *h2d_bytes = g_cpu_moe_h2d_bytes[tier];
+    if (resident) {
+        const size_t n = g_cpu_moe_tier[tier].entries.size();
+        *resident = n > UINT32_MAX ? UINT32_MAX : (uint32_t)n;
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+/* Backend-local, read-only profile accessors used by the exact dual-GPU
+ * regression.  They intentionally remain outside ds4_gpu.h because these
+ * states describe one ROCm cache policy rather than an engine contract. */
+extern "C" int ds4_rocm_cpu_moe_profile_rank_debug(
+        uint32_t rank,
+        uint64_t *samples,
+        uint64_t *assigned_hits,
+        uint64_t *assigned_miss_other_hit,
+        uint64_t *miss_neither,
+        uint64_t *both,
+        uint64_t *home_only,
+        uint64_t *peer_only) {
+    if (rank >= DS4_ROCM_CPU_MOE_COORDINATOR_SELECTED_MAX) return 0;
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    const rocm_cpu_moe_profile_rank_stats &s =
+        g_cpu_moe_profile_rank[rank];
+    if (samples) *samples = s.samples;
+    if (assigned_hits) *assigned_hits = s.assigned_hits;
+    if (assigned_miss_other_hit) {
+        *assigned_miss_other_hit = s.assigned_miss_other_hit;
+    }
+    if (miss_neither) *miss_neither = s.miss_neither;
+    if (both) *both = s.both;
+    if (home_only) *home_only = s.home_only;
+    if (peer_only) *peer_only = s.peer_only;
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+extern "C" int ds4_rocm_cpu_moe_profile_resident_debug(
+        uint64_t *samples,
+        uint64_t *intersection_sum,
+        uint64_t *intersection_max,
+        uint64_t *intersection_final,
+        uint64_t *union_sum,
+        uint64_t *union_max,
+        uint64_t *union_final,
+        uint64_t *duplicate_bytes_sum,
+        uint64_t *duplicate_bytes_max,
+        uint64_t *duplicate_bytes_final) {
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    const rocm_cpu_moe_profile_resident_stats &s =
+        g_cpu_moe_profile_resident;
+    if (samples) *samples = s.samples;
+    if (intersection_sum) *intersection_sum = s.intersection_sum;
+    if (intersection_max) *intersection_max = s.intersection_max;
+    if (intersection_final) *intersection_final = s.intersection_final;
+    if (union_sum) *union_sum = s.union_sum;
+    if (union_max) *union_max = s.union_max;
+    if (union_final) *union_final = s.union_final;
+    if (duplicate_bytes_sum) {
+        *duplicate_bytes_sum = s.duplicate_bytes_sum;
+    }
+    if (duplicate_bytes_max) {
+        *duplicate_bytes_max = s.duplicate_bytes_max;
+    }
+    if (duplicate_bytes_final) {
+        *duplicate_bytes_final = s.duplicate_bytes_final;
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+extern "C" int ds4_rocm_cpu_moe_profile_assignment_debug(
+        rocm_cpu_moe_profile_assignment_stats *stats) {
+    if (!stats) return 0;
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    *stats = g_cpu_moe_profile_assignment;
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+extern "C" int ds4_rocm_moe_expert_cache_debug(
+        int tier,
+        int *physical_device,
+        void **device_ptr,
+        uint64_t *slot_bytes) {
+    if (physical_device) *physical_device = -1;
+    if (device_ptr) *device_ptr = NULL;
+    if (slot_bytes) *slot_bytes = 0;
+    if (tier < 0 || tier >= DS4_MAX_GPUS) return 0;
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    const rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    void *ptr = !c.entries.empty() ? c.entries[0].base
+              : !c.slabs.empty() ? c.slabs[0].base : NULL;
+    const int ok = c.physical_device_valid && ptr != NULL &&
+                   c.slot_bytes != 0;
+    if (ok) {
+        if (physical_device) *physical_device = c.physical_device;
+        if (device_ptr) *device_ptr = ptr;
+        if (slot_bytes) *slot_bytes = c.slot_bytes;
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return ok;
+}
+
+extern "C" int ds4_rocm_cpu_moe_offload_compact_checksum(
+        int tier, uint32_t compact_expert, uint64_t *checksum) {
+    if (tier < 0 || tier >= g_n_gpus || !checksum) return 0;
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (!c.exec_ready || compact_expert >= c.exec_unique ||
+        c.exec_cache_id >= g_cpu_moe_host_tables.size() ||
+        !ds4_rocm_activate_device_context(tier)) {
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    const rocm_cpu_moe_host_table &host =
+        g_cpu_moe_host_tables[c.exec_cache_id];
+    const uint64_t gate_bytes = host.table.gate_expert_bytes;
+    const uint64_t down_bytes = host.table.down_expert_bytes;
+    const char *gate_src = NULL;
+    const char *up_src = NULL;
+    const char *down_src = NULL;
+    if (c.exec_slot_ptrs) {
+        if (compact_expert >= c.exec_entry_bases.size() ||
+            !c.exec_entry_bases[compact_expert]) {
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return 0;
+        }
+        gate_src = c.exec_entry_bases[compact_expert];
+        up_src = gate_src + gate_bytes;
+        down_src = gate_src + 2u * gate_bytes;
+    } else {
+        gate_src = c.compact_gate + compact_expert * gate_bytes;
+        up_src = c.compact_up + compact_expert * gate_bytes;
+        down_src = c.compact_down + compact_expert * down_bytes;
+    }
+    std::vector<unsigned char> bytes((size_t)host.expert_bytes);
+    cudaError_t err = cudaMemcpy(
+            bytes.data(), gate_src,
+            (size_t)gate_bytes, cudaMemcpyDeviceToHost);
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(bytes.data() + gate_bytes,
+                         up_src,
+                         (size_t)gate_bytes, cudaMemcpyDeviceToHost);
+    }
+    if (err == cudaSuccess) {
+        err = cudaMemcpy(bytes.data() + 2u * gate_bytes,
+                         down_src,
+                         (size_t)down_bytes, cudaMemcpyDeviceToHost);
+    }
+    if (err != cudaSuccess) {
+        (void)cudaGetLastError();
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        return 0;
+    }
+    uint64_t hash = UINT64_C(1469598103934665603);
+    for (unsigned char byte : bytes) {
+        hash ^= byte;
+        hash *= UINT64_C(1099511628211);
+    }
+    *checksum = hash;
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
+}
+
+extern "C" int ds4_rocm_cpu_moe_offload_exec_debug(
+        int tier, int *uses_slot_ptrs, void **slot_ptr_table) {
+    if (uses_slot_ptrs) *uses_slot_ptrs = 0;
+    if (slot_ptr_table) *slot_ptr_table = NULL;
+    if (tier < 0 || tier >= g_n_gpus) return 0;
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    const rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    const int ok = c.exec_ready != 0;
+    if (ok) {
+        if (uses_slot_ptrs) *uses_slot_ptrs = c.exec_slot_ptrs;
+        if (slot_ptr_table && c.exec_slot_ptrs) {
+            *slot_ptr_table = (void *)c.slot_ptrs;
+        }
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return ok;
+}
+
+extern "C" int ds4_rocm_cpu_moe_assignment_debug(
+        int tier,
+        int *active,
+        uint32_t *home_rank_mask,
+        uint32_t *rank_count,
+        uint32_t ranks[3],
+        void **gathered_weights) {
+    if (active) *active = 0;
+    if (home_rank_mask) *home_rank_mask = 0;
+    if (rank_count) *rank_count = 0;
+    if (ranks) memset(ranks, 0, 3u * sizeof(ranks[0]));
+    if (gathered_weights) *gathered_weights = NULL;
+    if (tier < 0 || tier >= g_n_gpus) return 0;
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    const rocm_cpu_moe_tier_cache &c = g_cpu_moe_tier[tier];
+    if (active) *active = c.exec_cache_aware_assignment;
+    if (home_rank_mask) *home_rank_mask = c.exec_home_rank_mask;
+    if (rank_count) *rank_count = c.exec_original_rank_count;
+    if (ranks) {
+        const uint32_t count = c.exec_original_rank_count < 3u
+            ? c.exec_original_rank_count : 3u;
+        memcpy(ranks, c.exec_original_rank,
+               count * sizeof(c.exec_original_rank[0]));
+    }
+    if (gathered_weights && c.exec_weights_tensor.ptr) {
+        *gathered_weights = c.exec_weights_tensor.ptr;
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+    return 1;
 }
 
 static int cuda_stream_cache_layer_stats_on(void) {
@@ -566,13 +3857,97 @@ __global__ static void dequant_q8_0_to_f16_transpose_kernel(
 static void cuda_shared_gate_up_async_cleanup(void);
 
 static void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
-    if (bytes == 0) return NULL;
-    if (g_cuda_tmp_bytes >= bytes) return g_cuda_tmp;
-    if (g_cuda_tmp) {
-        (void)cudaFree(g_cuda_tmp);
-        g_cuda_tmp = NULL;
-        g_cuda_tmp_bytes = 0;
+    if (bytes == 0 || bytes > SIZE_MAX) return NULL;
+    if (g_n_gpus > 1) {
+        int physical = -1;
+        if (!cuda_ok(cudaGetDevice(&physical), "get device for scratch")) {
+            return NULL;
+        }
+        int tier = g_current_logical_tier;
+        if (tier < 0 || tier >= g_n_gpus ||
+            g_gpu[tier].device_id != physical) {
+            tier = -1;
+            for (int i = 0; i < g_n_gpus; i++) {
+                if (g_gpu[i].device_id == physical) {
+                    tier = i;
+                    break;
+                }
+            }
+        }
+        if (tier < 0) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "cannot resolve active device %d for %s scratch\n",
+                    physical, what ? what : "temporary");
+            return NULL;
+        }
+        ds4_gpu_ctx *ctx = &g_gpu[tier];
+        if (ctx->scratch_pending) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d scratch growth refused while an unpublished "
+                    "replacement owner awaits cleanup\n",
+                    tier);
+            return NULL;
+        }
+        if (ctx->scratch_bytes >= bytes) return ctx->scratch;
+        void *ptr = NULL;
+        cudaError_t err = cudaMalloc(&ptr, (size_t)bytes);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d temp alloc failed for %s (%.2f MiB): %s\n",
+                    tier, what ? what : "scratch",
+                    (double)bytes / 1048576.0,
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            return NULL;
+        }
+        if (ctx->scratch &&
+            !cuda_ok(cudaDeviceSynchronize(),
+                     "synchronize scratch growth")) {
+            const cudaError_t free_err = cudaFree(ptr);
+            if (free_err != cudaSuccess) {
+                ctx->scratch_pending = ptr;
+                ctx->scratch_pending_bytes = (size_t)bytes;
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d scratch rollback free failed: %s; "
+                        "retaining unpublished owner\n",
+                        tier, cudaGetErrorString(free_err));
+                (void)cudaGetLastError();
+            }
+            return NULL;
+        }
+        if (ctx->scratch) {
+            const cudaError_t free_err = cudaFree(ctx->scratch);
+            if (free_err != cudaSuccess) {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d old scratch free failed: %s; retaining old "
+                        "owner and rejecting growth\n",
+                        tier, cudaGetErrorString(free_err));
+                (void)cudaGetLastError();
+                const cudaError_t rollback_err = cudaFree(ptr);
+                if (rollback_err != cudaSuccess) {
+                    ctx->scratch_pending = ptr;
+                    ctx->scratch_pending_bytes = (size_t)bytes;
+                    fprintf(stderr,
+                            DS4_GPU_LOG_PREFIX
+                            "tier %d new scratch rollback free failed: %s; "
+                            "retaining unpublished owner\n",
+                            tier, cudaGetErrorString(rollback_err));
+                    (void)cudaGetLastError();
+                }
+                return NULL;
+            }
+        }
+        ctx->scratch = ptr;
+        ctx->scratch_bytes = (size_t)bytes;
+        return ptr;
     }
+    if (g_cuda_tmp_pending) return NULL;
+    if (g_cuda_tmp_bytes >= bytes) return g_cuda_tmp;
     void *ptr = NULL;
     cudaError_t err = cudaMalloc(&ptr, (size_t)bytes);
     if (err != cudaSuccess) {
@@ -580,6 +3955,35 @@ static void *cuda_tmp_alloc(uint64_t bytes, const char *what) {
                 what ? what : "scratch", (double)bytes / 1048576.0, cudaGetErrorString(err));
         (void)cudaGetLastError();
         return NULL;
+    }
+    if (g_cuda_tmp &&
+        !cuda_ok(cudaDeviceSynchronize(),
+                 "synchronize scratch growth")) {
+        const cudaError_t free_err = cudaFree(ptr);
+        if (free_err != cudaSuccess) {
+            g_cuda_tmp_pending = ptr;
+            g_cuda_tmp_pending_bytes = bytes;
+            (void)cudaGetLastError();
+        }
+        return NULL;
+    }
+    if (g_cuda_tmp) {
+        const cudaError_t free_err = cudaFree(g_cuda_tmp);
+        if (free_err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "old singleton scratch free failed: %s; retaining old "
+                    "owner and rejecting growth\n",
+                    cudaGetErrorString(free_err));
+            (void)cudaGetLastError();
+            const cudaError_t rollback_err = cudaFree(ptr);
+            if (rollback_err != cudaSuccess) {
+                g_cuda_tmp_pending = ptr;
+                g_cuda_tmp_pending_bytes = bytes;
+                (void)cudaGetLastError();
+            }
+            return NULL;
+        }
     }
     g_cuda_tmp = ptr;
     g_cuda_tmp_bytes = bytes;
@@ -4589,6 +7993,24 @@ static const char *cuda_model_range_copy_uncached(
 
 static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, uint64_t bytes, const char *what) {
     if (bytes == 0) return cuda_model_ptr(model_map, offset);
+    if (g_n_gpus > 1) {
+        int physical = -1;
+        void *ptr = NULL;
+        if (!cuda_ok(cudaGetDevice(&physical),
+                     "get active device for model cache lookup")) {
+            return NULL;
+        }
+        if (ds4_gpu_lookup_model_cache_strict(model_map, offset, bytes,
+                                               physical, &ptr)) {
+            return (const char *)ptr;
+        }
+        /* A pointer cached on another GPU is not valid here, and falling
+         * through to the legacy singleton range table would silently make
+         * exactly that mistake.  Multi-device callers must install every
+         * permanent tensor on each device that executes it.  Routed experts
+         * use their own RAM-backed cache and do not enter this resolver. */
+        return NULL;
+    }
     const char *image_ptr =
         cuda_model_image_range_ptr(model_map, offset, bytes);
     if (image_ptr) return image_ptr;
@@ -4690,6 +8112,16 @@ static const char *cuda_model_range_ptr(const void *model_map, uint64_t offset, 
 
 static int cuda_model_range_is_cached(const void *model_map, uint64_t offset, uint64_t bytes) {
     if (bytes == 0) return 1;
+    if (g_n_gpus > 1) {
+        int physical = -1;
+        void *ptr = NULL;
+        if (cudaGetDevice(&physical) != cudaSuccess) {
+            (void)cudaGetLastError();
+            return 0;
+        }
+        return ds4_gpu_lookup_model_cache_strict(model_map, offset, bytes,
+                                                  physical, &ptr);
+    }
     if (cuda_model_image_range_ptr(model_map, offset, bytes)) return 1;
 
     const uint64_t end = offset + bytes;
@@ -4714,18 +8146,189 @@ static int cuda_model_range_is_cached(const void *model_map, uint64_t offset, ui
     return 0;
 }
 
-static void cuda_q8_f16_cache_release_all(void) {
-    for (const cuda_q8_f16_transpose_range &r : g_q8_f16_transpose_ranges) {
-        (void)cudaFree(r.device_ptr);
+static int cuda_q8_f16_active_device(int *logical_tier,
+                                      int *physical_device,
+                                      const char *what) {
+    int physical = -1;
+    if (cudaGetDevice(&physical) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX "cannot resolve the active device for %s\n",
+                what ? what : "q8 fp16 cache");
+        (void)cudaGetLastError();
+        return 0;
     }
-    for (const cuda_q8_f16_range &r : g_q8_f16_ranges) {
-        (void)cudaFree(r.device_ptr);
+    int tier = g_current_logical_tier;
+    if (tier < 0 || tier >= g_n_gpus ||
+        g_gpu[tier].device_id != physical) {
+        tier = -1;
+        for (int i = 0; i < g_n_gpus; i++) {
+            if (g_gpu[i].device_id == physical) {
+                tier = i;
+                break;
+            }
+        }
     }
-    g_q8_f16_transpose_ranges.clear();
-    g_q8_f16_transpose_by_offset.clear();
-    g_q8_f16_ranges.clear();
-    g_q8_f16_by_offset.clear();
-    g_q8_f16_bytes = 0;
+    if (tier < 0 || tier >= DS4_MAX_GPUS) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "active HIP device %d is not a configured tier for %s\n",
+                physical, what ? what : "q8 fp16 cache");
+        return 0;
+    }
+    *logical_tier = tier;
+    *physical_device = physical;
+    return 1;
+}
+
+static uint64_t cuda_q8_f16_range_bytes(uint64_t in_dim, uint64_t out_dim) {
+    uint64_t elements = 0;
+    uint64_t bytes = 0;
+    if (!cuda_u64_mul_checked(in_dim, out_dim, &elements) ||
+        !cuda_u64_mul_checked(elements, sizeof(__half), &bytes)) {
+        return UINT64_MAX;
+    }
+    return bytes;
+}
+
+static int cuda_q8_f16_cache_release_tier(int logical_tier) {
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return 0;
+    int owner = -1;
+    for (const cuda_q8_f16_transpose_range &r :
+         g_q8_f16_transpose_ranges[logical_tier]) {
+        if (!r.device_ptr) continue;
+        if (r.logical_tier != logical_tier || r.physical_device < 0 ||
+            (owner >= 0 && owner != r.physical_device)) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d q8 transpose cache has inconsistent physical "
+                    "ownership; retaining records\n", logical_tier);
+            return 0;
+        }
+        owner = r.physical_device;
+    }
+    for (const cuda_q8_f16_range &r : g_q8_f16_ranges[logical_tier]) {
+        if (!r.device_ptr) continue;
+        if (r.logical_tier != logical_tier || r.physical_device < 0 ||
+            (owner >= 0 && owner != r.physical_device)) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d q8 cache has inconsistent physical ownership; "
+                    "retaining records\n", logical_tier);
+            return 0;
+        }
+        owner = r.physical_device;
+    }
+    if (owner >= 0 && logical_tier < g_n_gpus &&
+        g_gpu[logical_tier].device_id != owner) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d q8 cache owner device %d does not match configured "
+                "physical device %d; retaining records\n",
+                logical_tier, owner, g_gpu[logical_tier].device_id);
+        return 0;
+    }
+
+    int previous = -1;
+    if (owner >= 0 && cudaGetDevice(&previous) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d q8 cache cannot save the current physical device "
+                "for release; retaining records\n",
+                logical_tier);
+        (void)cudaGetLastError();
+        return 0;
+    }
+    auto finish_release = [&](int result) -> int {
+        if (owner < 0) return result;
+        const int restored = rocm_restore_physical_device_checked(
+            previous, "q8 fp16 cache release");
+        return result && restored;
+    };
+    if (owner >= 0 && cudaSetDevice(owner) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d q8 cache cannot activate physical device %d for "
+                "release; retaining records\n", logical_tier, owner);
+        (void)cudaGetLastError();
+        return finish_release(0);
+    }
+    if (owner >= 0 && cudaDeviceSynchronize() != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d q8 cache release synchronization failed on "
+                "physical device %d; retaining records\n",
+                logical_tier, owner);
+        (void)cudaGetLastError();
+        return finish_release(0);
+    }
+
+    uint64_t retained_bytes = 0;
+    int all_released = 1;
+    std::vector<cuda_q8_f16_transpose_range> retained_transpose;
+    retained_transpose.reserve(
+            g_q8_f16_transpose_ranges[logical_tier].size());
+    for (const cuda_q8_f16_transpose_range &r :
+         g_q8_f16_transpose_ranges[logical_tier]) {
+        const cudaError_t err = r.device_ptr
+            ? cudaFree(r.device_ptr) : cudaSuccess;
+        if (err == cudaSuccess) continue;
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d q8 transpose cache free failed on physical device "
+                "%d: %s; retaining ownership record\n",
+                logical_tier, r.physical_device, cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        retained_transpose.push_back(r);
+        retained_bytes += cuda_q8_f16_range_bytes(r.in_dim, r.out_dim);
+        all_released = 0;
+    }
+    std::vector<cuda_q8_f16_range> retained;
+    retained.reserve(g_q8_f16_ranges[logical_tier].size());
+    for (const cuda_q8_f16_range &r : g_q8_f16_ranges[logical_tier]) {
+        const cudaError_t err = r.device_ptr
+            ? cudaFree(r.device_ptr) : cudaSuccess;
+        if (err == cudaSuccess) continue;
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d q8 cache free failed on physical device %d: %s; "
+                "retaining ownership record\n",
+                logical_tier, r.physical_device, cudaGetErrorString(err));
+        (void)cudaGetLastError();
+        retained.push_back(r);
+        retained_bytes += cuda_q8_f16_range_bytes(r.in_dim, r.out_dim);
+        all_released = 0;
+    }
+
+    g_q8_f16_transpose_ranges[logical_tier].swap(retained_transpose);
+    g_q8_f16_transpose_by_key[logical_tier].clear();
+    for (size_t i = 0;
+         i < g_q8_f16_transpose_ranges[logical_tier].size(); i++) {
+        const cuda_q8_f16_transpose_range &r =
+            g_q8_f16_transpose_ranges[logical_tier][i];
+        const cuda_q8_f16_key key = {
+            r.host_base, r.offset, r.weight_bytes, r.in_dim, r.out_dim,
+            r.physical_device};
+        g_q8_f16_transpose_by_key[logical_tier][key] = i;
+    }
+    g_q8_f16_ranges[logical_tier].swap(retained);
+    g_q8_f16_by_key[logical_tier].clear();
+    for (size_t i = 0; i < g_q8_f16_ranges[logical_tier].size(); i++) {
+        const cuda_q8_f16_range &r = g_q8_f16_ranges[logical_tier][i];
+        const cuda_q8_f16_key key = {
+            r.host_base, r.offset, r.weight_bytes, r.in_dim, r.out_dim,
+            r.physical_device};
+        g_q8_f16_by_key[logical_tier][key] = i;
+    }
+    g_q8_f16_bytes[logical_tier] = retained_bytes;
+    return finish_release(all_released);
+}
+
+static int cuda_q8_f16_cache_release_all(void) {
+    int ok = 1;
+    for (int tier = 0; tier < DS4_MAX_GPUS; tier++) {
+        if (!cuda_q8_f16_cache_release_tier(tier)) ok = 0;
+    }
+    return ok;
 }
 
 static int cuda_env_present(const char *env) {
@@ -4784,7 +8387,12 @@ static const ds4_rocm_runtime_config *cuda_runtime_config(void) {
             (dsv4_prequant_env == NULL ||
              cuda_env_present(dsv4_prequant_env));
         g_rocm_cfg.disable_splitk_attn_out_low = !g_quality_mode;
-        g_rocm_cfg.disable_shared_gate_up_fused_w32 = !g_quality_mode;
+        const char *shared_gate_up_fused_env =
+            getenv("DS4_ROCM_SHARED_GATE_UP_FUSED_W32");
+        g_rocm_cfg.disable_shared_gate_up_fused_w32 =
+            shared_gate_up_fused_env == NULL
+                ? !g_quality_mode
+                : !cuda_env_present(shared_gate_up_fused_env);
         g_rocm_cfg.attention_output_cublas_all = !g_quality_mode;
         g_rocm_cfg.shared_down_cublas = !g_quality_mode;
         const char *glm_grouped_value_project_env =
@@ -4822,9 +8430,15 @@ static const ds4_rocm_runtime_config *cuda_runtime_config(void) {
             cuda_env_present(getenv("DS4_ROCM_GRAPH_DUMP_NONINVASIVE"));
         g_rocm_cfg.graph_dump =
             graph_dump_requested && !graph_dump_noninvasive;
-        g_rocm_cfg.q8_decode_rpb = 1u;
-        g_rocm_cfg.q8_hc_decode_rpb = 16u;
-        g_rocm_cfg.attn_out_low_decode_rpb = 32u;
+        g_rocm_cfg.q8_decode_rpb =
+            cuda_rows_per_block_env_or_default(
+                "DS4_ROCM_Q8_DECODE_RPB", 1u);
+        g_rocm_cfg.q8_hc_decode_rpb =
+            cuda_rows_per_block_env_or_default(
+                "DS4_ROCM_Q8_HC_DECODE_RPB", 16u);
+        g_rocm_cfg.attn_out_low_decode_rpb =
+            cuda_rows_per_block_env_or_default(
+                "DS4_ROCM_ATTN_OUT_LOW_DECODE_RPB", 32u);
         const char *moe_decode_rpb_env = getenv("DS4_ROCM_MOE_DECODE_RPB");
         const int moe_decode_rpb_env_present =
             moe_decode_rpb_env != NULL && moe_decode_rpb_env[0] != '\0';
@@ -4854,7 +8468,14 @@ static bool cuda_q8_prequant_decode_enabled(void) {
     return !g_glm_model && cuda_runtime_config()->q8_prequant_decode;
 }
 
-static uint64_t cuda_q8_f16_cache_limit_bytes(void) {
+static uint64_t cuda_q8_f16_cache_limit_bytes(int logical_tier) {
+    if (g_cpu_moe_offload_enabled) {
+        return logical_tier >= 0 &&
+                       (uint32_t)logical_tier <
+                           g_moe_q8_f16_cache_limit_tiers
+            ? g_moe_q8_f16_cache_limit_per_tier[logical_tier]
+            : 0;
+    }
     if (!g_ssd_streaming_mode) return UINT64_MAX;
     const char *env = getenv("DS4_ROCM_STREAM_Q8_F16_CACHE_GB");
     if (env && env[0]) {
@@ -4904,39 +8525,51 @@ static uint64_t cuda_q8_f16_cache_reserve_bytes(uint64_t total_bytes) {
 }
 
 static void cuda_q8_f16_cache_budget_notice(
+        int logical_tier,
+        int physical_device,
         const char *reason,
         uint64_t request_bytes,
         uint64_t free_bytes,
         uint64_t total_bytes,
         uint64_t reserve_bytes,
         uint64_t limit_bytes) {
-    if (g_q8_f16_budget_notice_printed) return;
-    g_q8_f16_budget_notice_printed = 1;
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS ||
+        g_q8_f16_budget_notice_printed[logical_tier]) return;
+    g_q8_f16_budget_notice_printed[logical_tier] = 1;
     if (limit_bytes != UINT64_MAX && free_bytes == 0 && total_bytes == 0 && reserve_bytes == 0) {
         fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "q8 fp16 cache %s; using q8 kernels "
+                DS4_GPU_LOG_PREFIX
+                "tier %d/device %d q8 fp16 cache %s; using q8 kernels "
                 "(request=%.2f MiB cached=%.2f GiB limit=%.2f GiB)\n",
+                logical_tier,
+                physical_device,
                 reason,
                 (double)request_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0,
+                (double)g_q8_f16_bytes[logical_tier] / 1073741824.0,
                 (double)limit_bytes / 1073741824.0);
     } else if (limit_bytes == UINT64_MAX) {
         fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "q8 fp16 cache %s; using q8 kernels "
+                DS4_GPU_LOG_PREFIX
+                "tier %d/device %d q8 fp16 cache %s; using q8 kernels "
                 "(request=%.2f MiB cached=%.2f GiB free=%.2f GiB reserve=%.2f GiB total=%.2f GiB)\n",
+                logical_tier,
+                physical_device,
                 reason,
                 (double)request_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0,
+                (double)g_q8_f16_bytes[logical_tier] / 1073741824.0,
                 (double)free_bytes / 1073741824.0,
                 (double)reserve_bytes / 1073741824.0,
                 (double)total_bytes / 1073741824.0);
     } else {
         fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "q8 fp16 cache %s; using q8 kernels "
+                DS4_GPU_LOG_PREFIX
+                "tier %d/device %d q8 fp16 cache %s; using q8 kernels "
                 "(request=%.2f MiB cached=%.2f GiB limit=%.2f GiB free=%.2f GiB reserve=%.2f GiB total=%.2f GiB)\n",
+                logical_tier,
+                physical_device,
                 reason,
                 (double)request_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0,
+                (double)g_q8_f16_bytes[logical_tier] / 1073741824.0,
                 (double)limit_bytes / 1073741824.0,
                 (double)free_bytes / 1073741824.0,
                 (double)reserve_bytes / 1073741824.0,
@@ -4944,12 +8577,20 @@ static void cuda_q8_f16_cache_budget_notice(
     }
 }
 
-static int cuda_q8_f16_cache_has_budget(uint64_t request_bytes, const char *label) {
+static int cuda_q8_f16_cache_has_budget(int logical_tier,
+                                        int physical_device,
+                                        uint64_t request_bytes,
+                                        const char *label) {
     (void)label;
-    const uint64_t limit = cuda_q8_f16_cache_limit_bytes();
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return 0;
+    const uint64_t limit =
+        cuda_q8_f16_cache_limit_bytes(logical_tier);
     if (limit == 0) return 0;
-    if (g_q8_f16_bytes > limit || request_bytes > limit - g_q8_f16_bytes) {
-        cuda_q8_f16_cache_budget_notice("limit reached", request_bytes, 0, 0, 0, limit);
+    if (g_q8_f16_bytes[logical_tier] > limit ||
+        request_bytes > limit - g_q8_f16_bytes[logical_tier]) {
+        cuda_q8_f16_cache_budget_notice(logical_tier, physical_device,
+                                        "limit reached", request_bytes,
+                                        0, 0, 0, limit);
         return 0;
     }
 
@@ -4968,7 +8609,8 @@ static int cuda_q8_f16_cache_has_budget(uint64_t request_bytes, const char *labe
     const uint64_t reserve_bytes = cuda_q8_f16_cache_reserve_bytes(total_bytes);
     if (request_bytes > free_bytes ||
         free_bytes - request_bytes < reserve_bytes) {
-        cuda_q8_f16_cache_budget_notice("budget exhausted", request_bytes,
+        cuda_q8_f16_cache_budget_notice(logical_tier, physical_device,
+                                        "budget exhausted", request_bytes,
                                         free_bytes, total_bytes,
                                         reserve_bytes, limit);
         return 0;
@@ -4977,25 +8619,38 @@ static int cuda_q8_f16_cache_has_budget(uint64_t request_bytes, const char *labe
 }
 
 static void cuda_q8_f16_cache_disable_after_failure(const char *what, uint64_t request_bytes) {
-    if (!g_q8_f16_disabled_after_oom) {
+    int logical_tier = -1;
+    int physical_device = -1;
+    if (!cuda_q8_f16_active_device(&logical_tier, &physical_device, what)) {
+        return;
+    }
+    if (!g_q8_f16_disabled_after_oom[logical_tier]) {
         fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "q8 fp16 cache disabled after %s "
+                DS4_GPU_LOG_PREFIX
+                "tier %d/device %d q8 fp16 cache disabled after %s "
                 "(request=%.2f MiB cached=%.2f GiB); using q8 kernels\n",
+                logical_tier,
+                physical_device,
                 what ? what : "allocation failure",
                 (double)request_bytes / 1048576.0,
-                (double)g_q8_f16_bytes / 1073741824.0);
+                (double)g_q8_f16_bytes[logical_tier] / 1073741824.0);
     }
-    g_q8_f16_disabled_after_oom = 1;
-    if (!g_q8_f16_ranges.empty() || !g_q8_f16_transpose_ranges.empty()) {
+    g_q8_f16_disabled_after_oom[logical_tier] = 1;
+    if (!g_q8_f16_ranges[logical_tier].empty() ||
+        !g_q8_f16_transpose_ranges[logical_tier].empty()) {
         (void)cudaDeviceSynchronize();
-        cuda_q8_f16_cache_release_all();
+        cuda_q8_f16_cache_release_tier(logical_tier);
     }
     (void)cudaGetLastError();
 }
 
-static int cuda_q8_f16_cache_allowed(const char *label, uint64_t in_dim, uint64_t out_dim) {
+static int cuda_q8_f16_cache_allowed_for_tier(const char *label,
+                                               uint64_t in_dim,
+                                               uint64_t out_dim,
+                                               int logical_tier) {
     if (g_quality_mode) return 0;
-    if (g_q8_f16_disabled_after_oom) return 0;
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS ||
+        g_q8_f16_disabled_after_oom[logical_tier]) return 0;
     if (g_q8_f16_disabled_for_multi_model) return 0;
     if (getenv("DS4_CUDA_NO_Q8_F16_CACHE") != NULL) return 0;
     if (!label) return 0;
@@ -5018,6 +8673,20 @@ static int cuda_q8_f16_cache_allowed(const char *label, uint64_t in_dim, uint64_
            (in_dim == 4096u && out_dim == 1024u) ||
            (in_dim == 4096u && out_dim == 512u) ||
            (in_dim == 1024u && out_dim == 32768u);
+}
+
+static int cuda_q8_f16_cache_allowed(const char *label,
+                                      uint64_t in_dim,
+                                      uint64_t out_dim) {
+    int logical_tier = -1;
+    int physical_device = -1;
+    if (!cuda_q8_f16_active_device(&logical_tier, &physical_device,
+                                   "q8 fp16 cache eligibility")) {
+        return 0;
+    }
+    (void)physical_device;
+    return cuda_q8_f16_cache_allowed_for_tier(label, in_dim, out_dim,
+                                               logical_tier);
 }
 
 static int cuda_q8_label_is_attention_output(const char *label) {
@@ -5043,32 +8712,42 @@ static const __half *cuda_q8_f16_ptr(
         uint64_t in_dim,
         uint64_t out_dim,
         const char *label) {
-    auto exact = g_q8_f16_by_offset.find(offset);
-    if (exact != g_q8_f16_by_offset.end()) {
-        const cuda_q8_f16_range &r = g_q8_f16_ranges[exact->second];
-        if (r.host_base == model_map && r.weight_bytes == weight_bytes &&
-            r.in_dim == in_dim && r.out_dim == out_dim) {
+    int logical_tier = -1;
+    int physical_device = -1;
+    if (!cuda_q8_f16_active_device(&logical_tier, &physical_device,
+                                   label ? label : "q8 fp16 cache")) {
+        return NULL;
+    }
+    const cuda_q8_f16_key key = {
+        model_map, offset, weight_bytes, in_dim, out_dim, physical_device,
+    };
+    auto &ranges = g_q8_f16_ranges[logical_tier];
+    auto &by_key = g_q8_f16_by_key[logical_tier];
+    auto exact = by_key.find(key);
+    if (exact != by_key.end() && exact->second < ranges.size()) {
+        const cuda_q8_f16_range &r = ranges[exact->second];
+        if (r.logical_tier == logical_tier &&
+            r.physical_device == physical_device) {
             return r.device_ptr;
         }
     }
-    for (const cuda_q8_f16_range &r : g_q8_f16_ranges) {
-        if (r.host_base == model_map && r.offset == offset &&
-            r.weight_bytes == weight_bytes &&
-            r.in_dim == in_dim && r.out_dim == out_dim) {
-            return r.device_ptr;
-        }
-    }
-    if (!cuda_q8_f16_cache_allowed(label, in_dim, out_dim)) return NULL;
+    if (!cuda_q8_f16_cache_allowed_for_tier(label, in_dim, out_dim,
+                                             logical_tier)) return NULL;
 
     uint64_t out_bytes = 0;
     if (in_dim == 0u || out_dim == 0u ||
         !cuda_u64_mul3_checked(in_dim, out_dim, sizeof(__half), &out_bytes)) return NULL;
-    if (!cuda_q8_f16_cache_has_budget(out_bytes, label)) return NULL;
+    if (!cuda_q8_f16_cache_has_budget(logical_tier, physical_device,
+                                      out_bytes, label)) return NULL;
 
     const char *q8 = cuda_model_range_ptr(model_map, offset, weight_bytes, "q8_0");
     if (!q8) return NULL;
 
     __half *dev = NULL;
+    if (cudaSetDevice(physical_device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return NULL;
+    }
     cudaError_t err = cudaMalloc(&dev, (size_t)out_bytes);
     if (err != cudaSuccess) {
         fprintf(stderr, DS4_GPU_LOG_PREFIX "q8 fp16 cache alloc failed (%.2f MiB): %s\n",
@@ -5088,9 +8767,10 @@ static const __half *cuda_q8_f16_ptr(
         cuda_q8_f16_cache_disable_after_failure("dequant launch failure", out_bytes);
         return NULL;
     }
-    g_q8_f16_ranges.push_back({model_map, offset, weight_bytes, in_dim, out_dim, dev});
-    g_q8_f16_by_offset[offset] = g_q8_f16_ranges.size() - 1u;
-    g_q8_f16_bytes += out_bytes;
+    ranges.push_back({model_map, offset, weight_bytes, in_dim, out_dim, dev,
+                      logical_tier, physical_device});
+    by_key[key] = ranges.size() - 1u;
+    g_q8_f16_bytes[logical_tier] += out_bytes;
     return dev;
 }
 
@@ -5101,29 +8781,40 @@ static const __half *cuda_q8_f16_transpose_ptr(
         uint64_t in_dim,
         uint64_t out_dim,
         const char *label) {
-    auto exact = g_q8_f16_transpose_by_offset.find(offset);
-    if (exact != g_q8_f16_transpose_by_offset.end()) {
-        const cuda_q8_f16_transpose_range &r = g_q8_f16_transpose_ranges[exact->second];
-        if (r.host_base == model_map && r.weight_bytes == weight_bytes &&
-            r.in_dim == in_dim && r.out_dim == out_dim) {
+    int logical_tier = -1;
+    int physical_device = -1;
+    if (!cuda_q8_f16_active_device(
+            &logical_tier, &physical_device,
+            label ? label : "q8 fp16 transpose cache")) {
+        return NULL;
+    }
+    const cuda_q8_f16_key key = {
+        model_map, offset, weight_bytes, in_dim, out_dim, physical_device,
+    };
+    auto &ranges = g_q8_f16_transpose_ranges[logical_tier];
+    auto &by_key = g_q8_f16_transpose_by_key[logical_tier];
+    auto exact = by_key.find(key);
+    if (exact != by_key.end() && exact->second < ranges.size()) {
+        const cuda_q8_f16_transpose_range &r = ranges[exact->second];
+        if (r.logical_tier == logical_tier &&
+            r.physical_device == physical_device) {
             return r.device_ptr;
         }
     }
-    for (const cuda_q8_f16_transpose_range &r : g_q8_f16_transpose_ranges) {
-        if (r.host_base == model_map && r.offset == offset &&
-            r.weight_bytes == weight_bytes &&
-            r.in_dim == in_dim && r.out_dim == out_dim) {
-            return r.device_ptr;
-        }
-    }
-    if (!cuda_q8_f16_cache_allowed(label, in_dim, out_dim)) return NULL;
+    if (!cuda_q8_f16_cache_allowed_for_tier(label, in_dim, out_dim,
+                                             logical_tier)) return NULL;
     uint64_t out_bytes = 0;
     if (in_dim == 0u || out_dim == 0u ||
         !cuda_u64_mul3_checked(in_dim, out_dim, sizeof(__half), &out_bytes)) return NULL;
-    if (!cuda_q8_f16_cache_has_budget(out_bytes, label)) return NULL;
+    if (!cuda_q8_f16_cache_has_budget(logical_tier, physical_device,
+                                      out_bytes, label)) return NULL;
     const char *q8 = cuda_model_range_ptr(model_map, offset, weight_bytes, "q8_0");
     if (!q8) return NULL;
     __half *dev = NULL;
+    if (cudaSetDevice(physical_device) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return NULL;
+    }
     cudaError_t err = cudaMalloc(&dev, (size_t)out_bytes);
     if (err != cudaSuccess) {
         fprintf(stderr, DS4_GPU_LOG_PREFIX "q8 fp16 transpose cache alloc failed (%.2f MiB): %s\n",
@@ -5143,9 +8834,10 @@ static const __half *cuda_q8_f16_transpose_ptr(
         cuda_q8_f16_cache_disable_after_failure("transpose launch failure", out_bytes);
         return NULL;
     }
-    g_q8_f16_transpose_ranges.push_back({model_map, offset, weight_bytes, in_dim, out_dim, dev});
-    g_q8_f16_transpose_by_offset[offset] = g_q8_f16_transpose_ranges.size() - 1u;
-    g_q8_f16_bytes += out_bytes;
+    ranges.push_back({model_map, offset, weight_bytes, in_dim, out_dim, dev,
+                      logical_tier, physical_device});
+    by_key[key] = ranges.size() - 1u;
+    g_q8_f16_bytes[logical_tier] += out_bytes;
     return dev;
 }
 
@@ -5495,9 +9187,15 @@ static uint64_t cuda_model_cache_limit_bytes(void) {
 static int cuda_stream_model_cache_prepare_memory(
         uint64_t request_bytes,
         const char *what) {
-    if (!g_ssd_streaming_mode || request_bytes == 0 || g_q8_f16_bytes == 0) {
+    if (!g_ssd_streaming_mode || request_bytes == 0) {
         return 1;
     }
+    int logical_tier = -1;
+    int physical_device = -1;
+    if (!cuda_q8_f16_active_device(&logical_tier, &physical_device, what)) {
+        return 0;
+    }
+    if (g_q8_f16_bytes[logical_tier] == 0) return 1;
 
     size_t free_b = 0;
     size_t total_b = 0;
@@ -5517,15 +9215,18 @@ static int cuda_stream_model_cache_prepare_memory(
         return 0;
     }
     fprintf(stderr,
-            DS4_GPU_LOG_PREFIX "releasing %.2f GiB q8 fp16 cache for %s "
+            DS4_GPU_LOG_PREFIX
+            "tier %d/device %d releasing %.2f GiB q8 fp16 cache for %s "
             "(request=%.2f GiB free=%.2f GiB reserve=%.2f GiB)\n",
-            (double)g_q8_f16_bytes / 1073741824.0,
+            logical_tier,
+            physical_device,
+            (double)g_q8_f16_bytes[logical_tier] / 1073741824.0,
             what ? what : "streaming model spans",
             (double)request_bytes / 1073741824.0,
             (double)free_bytes / 1073741824.0,
             (double)reserve / 1073741824.0);
-    cuda_q8_f16_cache_release_all();
-    g_q8_f16_budget_notice_printed = 0;
+    if (!cuda_q8_f16_cache_release_tier(logical_tier)) return 0;
+    g_q8_f16_budget_notice_printed[logical_tier] = 0;
     return 1;
 }
 
@@ -5824,23 +9525,359 @@ static int cublas_ok(cublasStatus_t st, const char *what) {
     return 0;
 }
 
+static cublasMath_t ds4_rocm_blas_math_mode_for_quality(int quality_mode) {
+#if DS4_ROCM_RDNA2
+    (void)quality_mode;
+    /* gfx10 has no TF32 tensor-op mode.  hipBLAS may ignore the request, but
+     * selecting the default mode avoids an unsupported architecture hint. */
+    return CUBLAS_DEFAULT_MATH;
+#else
+    return quality_mode
+        ? CUBLAS_DEFAULT_MATH : CUBLAS_TF32_TENSOR_OP_MATH;
+#endif
+}
 
-extern "C" int ds4_gpu_init(void) {
-    int dev = 0;
-    if (!cuda_ok(cudaSetDevice(dev), "set device")) return 0;
+static cublasMath_t ds4_rocm_blas_math_mode(void) {
+    return ds4_rocm_blas_math_mode_for_quality(g_quality_mode);
+}
+
+static int ds4_rocm_arch_matches(const char *runtime_arch) {
+    const char *compiled_arch = DS4_ROCM_ARCH_NAME;
+    if (!runtime_arch || strncmp(compiled_arch, "gfx", 3) != 0) return 0;
+    const size_t n = strlen(compiled_arch);
+    return strncmp(runtime_arch, compiled_arch, n) == 0 &&
+           (runtime_arch[n] == '\0' || runtime_arch[n] == ':');
+}
+
+
+extern "C" int ds4_rocm_activate_device_context(int logical_tier) {
+    if (logical_tier < 0 || logical_tier >= g_n_gpus ||
+        !g_gpu[logical_tier].cublas_ready || !g_gpu[logical_tier].cublas) {
+        return 0;
+    }
+    if (!cuda_ok(cudaSetDevice(g_gpu[logical_tier].device_id),
+                 "activate device context")) {
+        return 0;
+    }
+    g_current_logical_tier = logical_tier;
+    g_cublas = (cublasHandle_t)g_gpu[logical_tier].cublas;
+    g_cublas_ready = 1;
+    return 1;
+}
+
+extern "C" int ds4_gpu_rocm_reserve_tmp_scratch_all_tiers(uint64_t bytes) {
+    if (bytes == 0u || bytes > SIZE_MAX || g_n_gpus <= 0 ||
+        g_n_gpus > DS4_MAX_GPUS) {
+        return 0;
+    }
+
+    int saved_physical = -1;
+    if (!cuda_ok(cudaGetDevice(&saved_physical),
+                 "get device before prefill scratch reserve")) {
+        return 0;
+    }
+    int restore_tier = -1;
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        if (g_gpu[tier].device_id == saved_physical) {
+            restore_tier = tier;
+            break;
+        }
+    }
+
+    int ok = 1;
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        if (!ds4_rocm_activate_device_context(tier) ||
+            !cuda_tmp_alloc(bytes, "configured prefill reserve")) {
+            ok = 0;
+            break;
+        }
+    }
+
+    /* Restore both the physical device and the active hipBLAS handle.  A
+     * caller may reserve while a graph is already parked on a nonzero tier. */
+    if (restore_tier >= 0) {
+        if (!ds4_rocm_activate_device_context(restore_tier)) ok = 0;
+    } else {
+        if (!cuda_ok(cudaSetDevice(saved_physical),
+                     "restore device after prefill scratch reserve")) {
+            ok = 0;
+        }
+        /* The restored HIP device is not part of this logical configuration,
+         * so no per-tier BLAS handle can honestly remain active. */
+        g_current_logical_tier = -1;
+        g_cublas = NULL;
+        g_cublas_ready = 0;
+    }
+    return ok;
+}
+
+extern "C" int ds4_gpu_rocm_tmp_scratch_debug(
+        int logical_tier,
+        uint64_t *reserved_bytes,
+        int *physical_device,
+        void **device_ptr) {
+    if (logical_tier < 0 || logical_tier >= g_n_gpus ||
+        !reserved_bytes || !physical_device || !device_ptr) {
+        return 0;
+    }
+    *physical_device = g_gpu[logical_tier].device_id;
+    if (g_n_gpus > 1) {
+        *reserved_bytes = g_gpu[logical_tier].scratch_bytes;
+        *device_ptr = g_gpu[logical_tier].scratch;
+    } else {
+        *reserved_bytes = g_cuda_tmp_bytes;
+        *device_ptr = g_cuda_tmp;
+    }
+    return 1;
+}
+
+/* The public tensor-free ABI is void and many in-place descriptors live on
+ * caller stacks.  If HIP cannot release an owned pointer immediately, move
+ * the ownership record here before the caller descriptor disappears.  Core
+ * cleanup drains this registry while every physical context is still alive. */
+extern "C" int ds4_rocm_defer_tensor_owner(
+        void *ptr, uint64_t bytes, int logical_tier, int physical_device) {
+    if (!ptr || bytes == 0 || logical_tier < 0 ||
+        logical_tier >= g_n_gpus || logical_tier >= DS4_MAX_GPUS ||
+        physical_device < 0 || bytes > SIZE_MAX ||
+        g_gpu[logical_tier].device_id != physical_device) {
+        return 0;
+    }
+    int ok = 1;
+    pthread_mutex_lock(&g_deferred_tensor_mutex);
+    for (const rocm_deferred_tensor_owner &owner :
+         g_deferred_tensor_owners) {
+        if (owner.ptr == ptr && owner.physical_device == physical_device) {
+            pthread_mutex_unlock(&g_deferred_tensor_mutex);
+            return 0;
+        }
+    }
+    try {
+        g_deferred_tensor_owners.push_back(
+                {ptr, bytes, logical_tier, physical_device});
+    } catch (...) {
+        ok = 0;
+    }
+    pthread_mutex_unlock(&g_deferred_tensor_mutex);
+    if (ok) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "deferred tier %d tensor owner %p (%.2f MiB) for checked "
+                "backend cleanup\n",
+                logical_tier, ptr, (double)bytes / 1048576.0);
+    }
+    return ok;
+}
+
+static int rocm_deferred_tensor_owners_release_all(void) {
+    pthread_mutex_lock(&g_deferred_tensor_mutex);
+    if (g_deferred_tensor_owners.empty()) {
+        pthread_mutex_unlock(&g_deferred_tensor_mutex);
+        return 1;
+    }
+    int previous = -1;
+    (void)cudaGetDevice(&previous);
+    uint64_t deferred_by_tier[DS4_MAX_GPUS] = {};
+    for (const rocm_deferred_tensor_owner &owner :
+         g_deferred_tensor_owners) {
+        if (owner.logical_tier < 0 || owner.logical_tier >= g_n_gpus ||
+            g_gpu[owner.logical_tier].device_id != owner.physical_device ||
+            owner.bytes > UINT64_MAX -
+                deferred_by_tier[owner.logical_tier] ||
+            cudaSetDevice(owner.physical_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "deferred tensor owner preflight failed for tier %d/"
+                    "device %d; retaining every deferred owner\n",
+                    owner.logical_tier, owner.physical_device);
+            if (previous >= 0) (void)cudaSetDevice(previous);
+            pthread_mutex_unlock(&g_deferred_tensor_mutex);
+            return 0;
+        }
+        deferred_by_tier[owner.logical_tier] += owner.bytes;
+    }
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        if (deferred_by_tier[tier] > g_gpu[tier].used_bytes) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "deferred tensor accounting exceeds tier %d usage; "
+                    "retaining every deferred owner\n",
+                    tier);
+            if (previous >= 0) (void)cudaSetDevice(previous);
+            pthread_mutex_unlock(&g_deferred_tensor_mutex);
+            return 0;
+        }
+    }
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        int has_owner = 0;
+        for (const rocm_deferred_tensor_owner &owner :
+             g_deferred_tensor_owners) {
+            if (owner.logical_tier == tier) {
+                has_owner = 1;
+                break;
+            }
+        }
+        if (has_owner &&
+            (cudaSetDevice(g_gpu[tier].device_id) != cudaSuccess ||
+             cudaDeviceSynchronize() != cudaSuccess)) {
+            (void)cudaGetLastError();
+            if (previous >= 0) (void)cudaSetDevice(previous);
+            pthread_mutex_unlock(&g_deferred_tensor_mutex);
+            return 0;
+        }
+    }
+
+    int ok = 1;
+    std::vector<rocm_deferred_tensor_owner> retained;
+    try {
+        retained.reserve(g_deferred_tensor_owners.size());
+    } catch (...) {
+        if (previous >= 0) (void)cudaSetDevice(previous);
+        pthread_mutex_unlock(&g_deferred_tensor_mutex);
+        return 0;
+    }
+    for (const rocm_deferred_tensor_owner &owner :
+         g_deferred_tensor_owners) {
+        if (cudaSetDevice(owner.physical_device) != cudaSuccess) {
+            (void)cudaGetLastError();
+            retained.push_back(owner);
+            ok = 0;
+            continue;
+        }
+        const cudaError_t err = cudaFree(owner.ptr);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "deferred tensor free failed for tier %d/device %d "
+                    "pointer %p: %s; retaining owner\n",
+                    owner.logical_tier, owner.physical_device, owner.ptr,
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            retained.push_back(owner);
+            ok = 0;
+            continue;
+        }
+        g_gpu[owner.logical_tier].used_bytes -= (size_t)owner.bytes;
+    }
+    g_deferred_tensor_owners.swap(retained);
+    if (previous >= 0) (void)cudaSetDevice(previous);
+    pthread_mutex_unlock(&g_deferred_tensor_mutex);
+    return ok;
+}
+
+/* Initialize one logical tier.  ds4_rocm_compat.cu owns topology discovery
+ * and calls this once per selected physical device; keeping handle creation
+ * here lets every existing GEMM wrapper continue using the cheap g_cublas
+ * alias without duplicating backend-private hipBLAS types in the shim. */
+extern "C" int ds4_rocm_init_device_context(int logical_tier,
+                                              int physical_device,
+                                              size_t budget_bytes) {
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS ||
+        physical_device < 0) {
+        return 0;
+    }
+    if (!cuda_ok(cudaSetDevice(physical_device), "set device")) return 0;
     cudaDeviceProp prop;
-    if (cudaGetDeviceProperties(&prop, dev) == cudaSuccess) {
-        fprintf(stderr, DS4_GPU_LOG_PREFIX "backend initialized on %s (sm_%d%d)\n",
-                prop.name, prop.major, prop.minor);
+    if (!cuda_ok(cudaGetDeviceProperties(&prop, physical_device),
+                 "get device properties")) {
+        return 0;
     }
-    if (!g_cublas_ready) {
-        if (!cublas_ok(cublasCreate(&g_cublas), "create handle")) return 0;
-        const cublasMath_t math_mode = g_quality_mode ? CUBLAS_DEFAULT_MATH : CUBLAS_TF32_TENSOR_OP_MATH;
-        (void)cublasSetMathMode(g_cublas, math_mode);
-        g_cublas_ready = 1;
+    if (!ds4_rocm_arch_matches(prop.gcnArchName)) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "binary targets %s but device %d reports %s; rebuild with "
+                "ROCM_ARCH=%s\n",
+                DS4_ROCM_ARCH_NAME,
+                physical_device,
+                prop.gcnArchName[0] ? prop.gcnArchName : "unknown",
+                prop.gcnArchName[0] ? prop.gcnArchName : "<device gfx target>");
+        return 0;
     }
-#ifdef __HIP_PLATFORM_AMD__
-    if (!g_hipblaslt_ready) {
+    if (prop.warpSize != 32) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "%s reports wavefront size %d; this backend requires wave32\n",
+                prop.name, prop.warpSize);
+        return 0;
+    }
+#if DS4_ROCM_RDNA2
+    const char *profile = "RDNA2 packed-dot";
+#elif DS4_ROCM_HAVE_WMMA
+    const char *profile = "rocWMMA";
+#else
+    const char *profile = "wave32 scalar";
+#endif
+    char pci_bus_id[32] = "unknown";
+    if (hipDeviceGetPCIBusId(pci_bus_id, (int)sizeof(pci_bus_id),
+                             physical_device) !=
+        hipSuccess) {
+        (void)hipGetLastError();
+        memcpy(pci_bus_id, "unknown", sizeof("unknown"));
+    }
+    fprintf(stderr,
+            DS4_GPU_LOG_PREFIX
+            "tier %d initialized on %s (%s, %s, HIP device %d, PCI %s, "
+            "%d compute units reported, %.2f GiB VRAM)\n",
+            logical_tier,
+            prop.name,
+            prop.gcnArchName[0] ? prop.gcnArchName : "unknown gfx target",
+            profile,
+            physical_device,
+            pci_bus_id,
+            prop.multiProcessorCount,
+            (double)prop.totalGlobalMem / 1073741824.0);
+
+    ds4_gpu_ctx *ctx = &g_gpu[logical_tier];
+    memset(ctx, 0, sizeof(*ctx));
+    ctx->device_id = physical_device;
+    ctx->budget_bytes = budget_bytes;
+
+    cudaStream_t stream = NULL;
+    if (!cuda_ok(cudaStreamCreateWithFlags(&stream, cudaStreamNonBlocking),
+                 "create tier stream")) {
+        return 0;
+    }
+    ctx->stream = (void *)stream;
+    cudaEvent_t event = NULL;
+    if (!cuda_ok(cudaEventCreateWithFlags(&event, cudaEventDisableTiming),
+                 "create tier boundary event")) {
+        (void)cudaStreamDestroy(stream);
+        ctx->stream = NULL;
+        return 0;
+    }
+    ctx->boundary_event = (void *)event;
+
+    cublasHandle_t handle = NULL;
+    if (!cublas_ok(cublasCreate(&handle), "create tier handle")) {
+        (void)cudaEventDestroy(event);
+        (void)cudaStreamDestroy(stream);
+        ctx->boundary_event = NULL;
+        ctx->stream = NULL;
+        return 0;
+    }
+    if (!cublas_ok(cublasSetMathMode(handle, ds4_rocm_blas_math_mode()),
+                   "set tier math mode")) {
+        (void)cublasDestroy(handle);
+        (void)cudaEventDestroy(event);
+        (void)cudaStreamDestroy(stream);
+        ctx->boundary_event = NULL;
+        ctx->stream = NULL;
+        return 0;
+    }
+    ctx->cublas = (void *)handle;
+    ctx->cublas_ready = 1;
+    g_cublas_quality_mode[logical_tier] = g_quality_mode;
+    g_cublas_quality_valid[logical_tier] = 1;
+    g_cublas_quality_generation[logical_tier] = g_quality_apply_generation;
+    if (g_n_gpus < logical_tier + 1) g_n_gpus = logical_tier + 1;
+    if (!ds4_rocm_activate_device_context(logical_tier)) return 0;
+
+#if DS4_ROCM_HAVE_HIPBLASLT
+    /* hipBLASLt is not built for the gfx1030 profile.  On architectures
+     * which do enable it, retain the legacy single shared handle until its
+     * plan cache is made per-tier; ordinary hipBLAS remains per-device. */
+    if (g_n_gpus == 1 && !g_hipblaslt_ready) {
         if (hipblaslt_ok(hipblasLtCreate(&g_hipblaslt), "create handle")) {
             g_hipblaslt_ready = 1;
         }
@@ -5849,19 +9886,348 @@ extern "C" int ds4_gpu_init(void) {
     return 1;
 }
 
+extern "C" int ds4_gpu_init(void) {
+    int dev = 0;
+    if (!cuda_ok(cudaGetDevice(&dev), "get current device")) return 0;
+    if (g_n_gpus > 0) {
+        ds4_gpu_cleanup();
+        if (g_n_gpus > 0) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "single-device reinitialization refused because prior "
+                    "device owners could not be released\n");
+            return 0;
+        }
+    } else {
+        memset(g_gpu, 0, sizeof(g_gpu));
+    }
+    return ds4_rocm_init_device_context(0, dev, 0);
+}
+
+static int rocm_selected_readback_release_all(void) {
+    int have_owner = 0;
+    for (int tier = 0; tier < DS4_MAX_GPUS; tier++) {
+        const rocm_selected_readback_context &ctx =
+            g_selected_readback[tier];
+        if (!ctx.stream && !ctx.event) continue;
+        if (!ctx.physical_device_valid || ctx.physical_device < 0) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d selected-readback objects have no physical "
+                    "owner; retaining them\n",
+                    tier);
+            return 0;
+        }
+        have_owner = 1;
+    }
+    if (!have_owner) {
+        memset(g_selected_readback, 0, sizeof(g_selected_readback));
+        return 1;
+    }
+
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "cannot save the physical device before selected-readback "
+                "cleanup\n");
+        (void)cudaGetLastError();
+        return 0;
+    }
+
+    int ok = 1;
+    for (int tier = 0; tier < DS4_MAX_GPUS; tier++) {
+        rocm_selected_readback_context &ctx = g_selected_readback[tier];
+        if (!ctx.stream && !ctx.event) {
+            memset(&ctx, 0, sizeof(ctx));
+            continue;
+        }
+        if (cudaSetDevice(ctx.physical_device) != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d selected-readback cleanup cannot activate "
+                    "physical device %d; retaining objects\n",
+                    tier, ctx.physical_device);
+            (void)cudaGetLastError();
+            ok = 0;
+            continue;
+        }
+        if (ctx.stream) {
+            const cudaError_t err = cudaStreamDestroy(ctx.stream);
+            if (err == cudaSuccess) {
+                ctx.stream = NULL;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d selected-readback stream destroy failed on "
+                        "physical device %d: %s; retaining owner\n",
+                        tier, ctx.physical_device, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                ok = 0;
+            }
+        }
+        /* Do not drop an event while an undestroyed stream can still wait on
+         * it.  A later cleanup retry retains the same physical owner. */
+        if (!ctx.stream && ctx.event) {
+            const cudaError_t err = cudaEventDestroy(ctx.event);
+            if (err == cudaSuccess) {
+                ctx.event = NULL;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d selected-readback event destroy failed on "
+                        "physical device %d: %s; retaining owner\n",
+                        tier, ctx.physical_device, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                ok = 0;
+            }
+        }
+        if (!ctx.stream && !ctx.event) {
+            memset(&ctx, 0, sizeof(ctx));
+        }
+    }
+    if (cudaSetDevice(previous) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "selected-readback cleanup could not restore physical "
+                "device %d\n",
+                previous);
+        (void)cudaGetLastError();
+        ok = 0;
+    }
+    return ok;
+}
+
 extern "C" void ds4_gpu_cleanup(void) {
-    (void)cudaDeviceSynchronize();
+    if (g_n_gpus <= 0) {
+        pthread_mutex_lock(&g_cpu_moe_mutex);
+        const int source_ok = rocm_cpu_moe_release_all();
+        if (source_ok) {
+            g_cpu_moe_offload_enabled = 0;
+            g_moe_expert_source = DS4_GPU_MOE_EXPERT_SOURCE_NONE;
+            g_moe_cache_budget_tiers = 0;
+            memset(g_moe_cache_budget_per_tier, 0,
+                   sizeof(g_moe_cache_budget_per_tier));
+        }
+        pthread_mutex_unlock(&g_cpu_moe_mutex);
+        if (!source_ok) return;
+        if (!rocm_deferred_tensor_owners_release_all()) return;
+        if (!ds4_rocm_cleanup_mgpu_backend()) return;
+        if (!rocm_selected_readback_release_all()) return;
+        g_ssd_streaming_mode = 0;
+        memset(&g_rocm_cfg, 0, sizeof(g_rocm_cfg));
+        return;
+    }
+    int owners_ready = 1;
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        if (cudaSetDevice(g_gpu[tier].device_id) == cudaSuccess) {
+            if (cudaDeviceSynchronize() != cudaSuccess) {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d/device %d synchronization failed during "
+                        "cleanup preflight\n",
+                        tier, g_gpu[tier].device_id);
+                (void)cudaGetLastError();
+                owners_ready = 0;
+            }
+        } else {
+            (void)cudaGetLastError();
+            owners_ready = 0;
+        }
+    }
+    if (!owners_ready) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "GPU cleanup deferred because an owning physical device "
+                "could not be activated; allocation records are retained\n");
+        return;
+    }
+    (void)ds4_rocm_activate_device_context(0);
     cuda_stream_cache_stats_print("cleanup");
+    pthread_mutex_lock(&g_cpu_moe_mutex);
+    if (g_cpu_moe_offload_enabled || g_cpu_moe_release_pending) {
+        const char *source_name = rocm_moe_expert_source_name();
+        for (int tier = 0; tier < g_n_gpus; tier++) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d %s expert cache hits=%llu misses=%llu "
+                    "%s->VRAM=%.2f GiB\n",
+                    tier, source_name,
+                    (unsigned long long)g_cpu_moe_cache_hits[tier],
+                    (unsigned long long)g_cpu_moe_cache_misses[tier],
+                    source_name,
+                    (double)g_cpu_moe_h2d_bytes[tier] / 1073741824.0);
+        }
+        if (g_cpu_moe_profile_calls != 0) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "dynamic MoE coordinator profile: calls=%llu "
+                    "parallel_miss_calls=%llu selected_readback=%.2f us/call "
+                    "tier_prepare=%.2f us/call\n",
+                    (unsigned long long)g_cpu_moe_profile_calls,
+                    (unsigned long long)g_cpu_moe_profile_parallel_calls,
+                    g_cpu_moe_profile_readback_seconds * 1.0e6 /
+                        (double)g_cpu_moe_profile_calls,
+                    g_cpu_moe_profile_prepare_seconds * 1.0e6 /
+                        (double)g_cpu_moe_profile_calls);
+            const rocm_cpu_moe_profile_resident_stats &resident =
+                g_cpu_moe_profile_resident;
+            if (resident.samples != 0) {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "dynamic MoE cross-tier residency: samples=%llu "
+                        "intersection_experts mean=%.2f max=%llu final=%llu "
+                        "union_experts mean=%.2f max=%llu final=%llu "
+                        "duplicate_bytes mean=%.2f MiB max=%.2f MiB "
+                        "final=%.2f MiB\n",
+                        (unsigned long long)resident.samples,
+                        (double)resident.intersection_sum /
+                            (double)resident.samples,
+                        (unsigned long long)resident.intersection_max,
+                        (unsigned long long)resident.intersection_final,
+                        (double)resident.union_sum /
+                            (double)resident.samples,
+                        (unsigned long long)resident.union_max,
+                        (unsigned long long)resident.union_final,
+                        (double)resident.duplicate_bytes_sum /
+                            (double)resident.samples / 1048576.0,
+                        (double)resident.duplicate_bytes_max / 1048576.0,
+                        (double)resident.duplicate_bytes_final / 1048576.0);
+            }
+            const rocm_cpu_moe_profile_assignment_stats &assignment =
+                g_cpu_moe_profile_assignment;
+            if (assignment.samples != 0) {
+                const double samples = (double)assignment.samples;
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "dynamic MoE fixed 3/3 ownership simulation: "
+                        "samples=%llu home_misses=%.3f/call "
+                        "peer_misses=%.3f/call total_misses=%.3f/call "
+                        "max_tier_misses=%.3f/call\n",
+                        (unsigned long long)assignment.samples,
+                        (double)assignment.fixed_home_misses / samples,
+                        (double)assignment.fixed_peer_misses / samples,
+                        (double)assignment.fixed_total_misses / samples,
+                        (double)assignment.fixed_max_tier_misses / samples);
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "dynamic MoE whole-half total-first simulation: "
+                        "selected_total=%.3f/call selected_max=%.3f/call "
+                        "improved_calls=%llu total_misses_saved=%llu "
+                        "(%.3f/call)\n",
+                        (double)assignment.whole_total_first.
+                            selected_total_misses / samples,
+                        (double)assignment.whole_total_first.
+                            selected_max_tier_misses / samples,
+                        (unsigned long long)assignment.whole_total_first.
+                            improved_calls,
+                        (unsigned long long)assignment.whole_total_first.
+                            primary_misses_saved,
+                        (double)assignment.whole_total_first.
+                            primary_misses_saved / samples);
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "dynamic MoE whole-half max-first simulation: "
+                        "selected_total=%.3f/call selected_max=%.3f/call "
+                        "improved_calls=%llu critical_misses_saved=%llu "
+                        "(%.3f/call)\n",
+                        (double)assignment.whole_max_first.
+                            selected_total_misses / samples,
+                        (double)assignment.whole_max_first.
+                            selected_max_tier_misses / samples,
+                        (unsigned long long)assignment.whole_max_first.
+                            improved_calls,
+                        (unsigned long long)assignment.whole_max_first.
+                            primary_misses_saved,
+                        (double)assignment.whole_max_first.
+                            primary_misses_saved / samples);
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "dynamic MoE arbitrary balanced-3/3 total-first "
+                        "simulation: selected_total=%.3f/call "
+                        "selected_max=%.3f/call improved_calls=%llu "
+                        "total_misses_saved=%llu (%.3f/call)\n",
+                        (double)assignment.arbitrary_total_first.
+                            selected_total_misses / samples,
+                        (double)assignment.arbitrary_total_first.
+                            selected_max_tier_misses / samples,
+                        (unsigned long long)assignment.arbitrary_total_first.
+                            improved_calls,
+                        (unsigned long long)assignment.arbitrary_total_first.
+                            primary_misses_saved,
+                        (double)assignment.arbitrary_total_first.
+                            primary_misses_saved / samples);
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "dynamic MoE arbitrary balanced-3/3 max-first "
+                        "simulation: selected_total=%.3f/call "
+                        "selected_max=%.3f/call improved_calls=%llu "
+                        "critical_misses_saved=%llu (%.3f/call)\n",
+                        (double)assignment.arbitrary_max_first.
+                            selected_total_misses / samples,
+                        (double)assignment.arbitrary_max_first.
+                            selected_max_tier_misses / samples,
+                        (unsigned long long)assignment.arbitrary_max_first.
+                            improved_calls,
+                        (unsigned long long)assignment.arbitrary_max_first.
+                            primary_misses_saved,
+                        (double)assignment.arbitrary_max_first.
+                            primary_misses_saved / samples);
+            }
+            for (uint32_t rank = 0;
+                 rank < DS4_ROCM_CPU_MOE_COORDINATOR_SELECTED_MAX;
+                 rank++) {
+                const rocm_cpu_moe_profile_rank_stats &s =
+                    g_cpu_moe_profile_rank[rank];
+                if (s.samples == 0) continue;
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "dynamic MoE original rank %u: samples=%llu "
+                        "assigned_hits=%llu assigned_miss_other_hit=%llu "
+                        "miss_neither=%llu both=%llu home_only=%llu "
+                        "peer_only=%llu\n",
+                        rank,
+                        (unsigned long long)s.samples,
+                        (unsigned long long)s.assigned_hits,
+                        (unsigned long long)s.assigned_miss_other_hit,
+                        (unsigned long long)s.miss_neither,
+                        (unsigned long long)s.both,
+                        (unsigned long long)s.home_only,
+                        (unsigned long long)s.peer_only);
+            }
+        }
+        if (rocm_cpu_moe_release_all()) {
+            g_cpu_moe_offload_enabled = 0;
+            g_moe_expert_source = DS4_GPU_MOE_EXPERT_SOURCE_NONE;
+            g_moe_cache_budget_tiers = 0;
+            memset(g_moe_cache_budget_per_tier, 0,
+                   sizeof(g_moe_cache_budget_per_tier));
+        } else {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "%s expert cache cleanup deferred because an owning "
+                    "device could not be activated\n", source_name);
+            pthread_mutex_unlock(&g_cpu_moe_mutex);
+            return;
+        }
+        (void)ds4_rocm_activate_device_context(0);
+    }
+    pthread_mutex_unlock(&g_cpu_moe_mutex);
+
+    /* Cross-module owners must be released while every per-tier context is
+     * still alive.  Each phase is retryable and retains its records on
+     * failure; do not proceed into legacy singleton or context teardown if a
+     * phase reports an outstanding owner. */
+    if (!rocm_deferred_tensor_owners_release_all()) return;
+    if (!cuda_q8_f16_cache_release_all()) return;
+    if (!ds4_rocm_cleanup_mgpu_backend()) return;
+    if (!rocm_selected_readback_release_all()) return;
+
     cuda_shared_gate_up_async_cleanup();
-#ifdef __HIP_PLATFORM_AMD__
+#if DS4_ROCM_HAVE_HIPBLASLT
     hipblaslt_gemm_plan_clear();
 #endif
-    if (g_cublas_ready) {
-        (void)cublasDestroy(g_cublas);
-        g_cublas_ready = 0;
-        g_cublas = NULL;
-    }
-#ifdef __HIP_PLATFORM_AMD__
+#if DS4_ROCM_HAVE_HIPBLASLT
     if (g_hipblaslt_ready) {
         (void)hipblasLtDestroy(g_hipblaslt);
         g_hipblaslt_ready = 0;
@@ -5869,13 +10235,38 @@ extern "C" void ds4_gpu_cleanup(void) {
     }
 #endif
     cuda_model_range_release_all();
-    cuda_q8_f16_cache_release_all();
     cuda_stream_selected_cache_release();
-    g_q8_f16_disabled_after_oom = 0;
+    memset(g_q8_f16_disabled_after_oom, 0,
+           sizeof(g_q8_f16_disabled_after_oom));
     g_q8_f16_disabled_for_multi_model = 0;
-    g_q8_f16_budget_notice_printed = 0;
+    memset(g_q8_f16_budget_notice_printed, 0,
+           sizeof(g_q8_f16_budget_notice_printed));
+    memset(g_q8_f16_preload_disabled, 0,
+           sizeof(g_q8_f16_preload_disabled));
+    if (g_cuda_tmp_pending) {
+        const cudaError_t err = cudaFree(g_cuda_tmp_pending);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "unpublished singleton scratch cleanup failed: %s; "
+                    "retaining owner\n",
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            return;
+        }
+        g_cuda_tmp_pending = NULL;
+        g_cuda_tmp_pending_bytes = 0;
+    }
     if (g_cuda_tmp) {
-        (void)cudaFree(g_cuda_tmp);
+        const cudaError_t err = cudaFree(g_cuda_tmp);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "singleton scratch cleanup failed: %s; retaining owner\n",
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            return;
+        }
         g_cuda_tmp = NULL;
         g_cuda_tmp_bytes = 0;
     }
@@ -5899,15 +10290,6 @@ extern "C" void ds4_gpu_cleanup(void) {
         (void)cudaStreamDestroy(g_stream_selected_upload_stream);
         g_stream_selected_upload_stream = NULL;
     }
-    if (g_selected_readback_stream) {
-        (void)cudaStreamDestroy(g_selected_readback_stream);
-        g_selected_readback_stream = NULL;
-    }
-    if (g_selected_readback_event) {
-        (void)cudaEventDestroy(g_selected_readback_event);
-        g_selected_readback_event = NULL;
-    }
-    g_selected_readback_event_value = 0;
     cuda_model_image_release_all();
     g_model_host_base = NULL;
     g_model_device_base = NULL;
@@ -5915,6 +10297,7 @@ extern "C" void ds4_gpu_cleanup(void) {
     g_model_device_owned = 0;
     g_model_range_mapping_supported = 1;
     g_model_fd = -1;
+    g_model_fd_host_base = NULL;
     if (g_model_direct_fd >= 0) {
         (void)close(g_model_direct_fd);
         g_model_direct_fd = -1;
@@ -5922,20 +10305,217 @@ extern "C" void ds4_gpu_cleanup(void) {
     g_model_direct_align = 1;
     g_model_file_size = 0;
     g_model_cache_full = 0;
+
+    /* Compatibility-layer resources were released before the singleton
+     * state above.  Tear down core per-tier objects last. */
+    int core_ok = 1;
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        ds4_gpu_ctx *ctx = &g_gpu[tier];
+        if (cudaSetDevice(ctx->device_id) != cudaSuccess) {
+            (void)cudaGetLastError();
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d cleanup lost physical device %d after "
+                    "preflight; retaining remaining context records\n",
+                    tier, ctx->device_id);
+            return;
+        }
+        if (ctx->scratch_pending) {
+            const cudaError_t err = cudaFree(ctx->scratch_pending);
+            if (err == cudaSuccess) {
+                ctx->scratch_pending = NULL;
+                ctx->scratch_pending_bytes = 0;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d unpublished scratch free failed: %s; "
+                        "retaining owner\n",
+                        tier, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                core_ok = 0;
+            }
+        }
+        if (ctx->scratch) {
+            const cudaError_t err = cudaFree(ctx->scratch);
+            if (err == cudaSuccess) {
+                ctx->scratch = NULL;
+                ctx->scratch_bytes = 0;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d scratch free failed: %s; retaining owner\n",
+                        tier, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                core_ok = 0;
+            }
+        }
+        if (ctx->cublas) {
+            const cublasStatus_t st =
+                cublasDestroy((cublasHandle_t)ctx->cublas);
+            if (st == CUBLAS_STATUS_SUCCESS) {
+                ctx->cublas = NULL;
+                ctx->cublas_ready = 0;
+                g_cublas_quality_valid[tier] = 0;
+                g_cublas_quality_generation[tier] = 0;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d hipBLAS handle destroy failed: status %d; "
+                        "retaining owner\n",
+                        tier, (int)st);
+                core_ok = 0;
+            }
+        }
+        if (ctx->boundary_event) {
+            const cudaError_t err =
+                cudaEventDestroy((cudaEvent_t)ctx->boundary_event);
+            if (err == cudaSuccess) {
+                ctx->boundary_event = NULL;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d boundary event destroy failed: %s; "
+                        "retaining owner\n",
+                        tier, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                core_ok = 0;
+            }
+        }
+        if (ctx->stream) {
+            const cudaError_t err =
+                cudaStreamDestroy((cudaStream_t)ctx->stream);
+            if (err == cudaSuccess) {
+                ctx->stream = NULL;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d stream destroy failed: %s; retaining owner\n",
+                        tier, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+                core_ok = 0;
+            }
+        }
+    }
+    g_current_logical_tier = -1;
+    g_cublas = NULL;
+    g_cublas_ready = 0;
+    if (!core_ok) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "core context cleanup incomplete; retaining tier records "
+                "for a retry\n");
+        return;
+    }
+    memset(g_gpu, 0, sizeof(g_gpu));
+    memset(g_gpu_peer_ok, 0, sizeof(g_gpu_peer_ok));
+    memset(g_cublas_quality_mode, 0, sizeof(g_cublas_quality_mode));
+    memset(g_cublas_quality_valid, 0, sizeof(g_cublas_quality_valid));
+    memset(g_cublas_quality_generation, 0,
+           sizeof(g_cublas_quality_generation));
+    g_quality_apply_generation = 0;
+    g_ssd_streaming_mode = 0;
+    memset(&g_rocm_cfg, 0, sizeof(g_rocm_cfg));
+    g_n_gpus = 0;
 }
 
 __global__ static void fill_f32_kernel(float *x, uint64_t n, float v);
 
+static int rocm_tensor_tier(const ds4_gpu_tensor *tensor) {
+    if (!tensor || tensor->device_id < 0) return 0;
+    return tensor->device_id;
+}
+
+struct rocm_tensor_tier_scope {
+    int previous_physical;
+    int previous_logical;
+    int saved;
+};
+
+static int rocm_logical_tier_for_physical(int physical) {
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        if (g_gpu[tier].device_id == physical) return tier;
+    }
+    return -1;
+}
+
+static int rocm_enter_tensor_tier(int tier,
+                                  rocm_tensor_tier_scope *scope) {
+    if (!scope || tier < 0 || tier >= g_n_gpus) return 0;
+    scope->previous_physical = -1;
+    scope->previous_logical = -1;
+    scope->saved = 0;
+    if (cudaGetDevice(&scope->previous_physical) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "cannot save the physical device before a tensor operation\n");
+        (void)cudaGetLastError();
+        return 0;
+    }
+    scope->previous_logical =
+        rocm_logical_tier_for_physical(scope->previous_physical);
+    scope->saved = 1;
+    if (ds4_rocm_activate_device_context(tier)) return 1;
+
+    if (!rocm_restore_physical_device_checked(
+                scope->previous_physical, "failed tensor operation entry")) {
+        scope->saved = 0;
+        return 0;
+    }
+    if (scope->previous_logical < 0) {
+        g_current_logical_tier = -1;
+        g_cublas = NULL;
+        g_cublas_ready = 0;
+    }
+    scope->saved = 0;
+    return 0;
+}
+
+static int rocm_leave_tensor_tier(const rocm_tensor_tier_scope *scope) {
+    if (!scope || !scope->saved || scope->previous_physical < 0) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tensor operation has no saved physical device to restore\n");
+        g_current_logical_tier = -1;
+        g_cublas = NULL;
+        g_cublas_ready = 0;
+        return 0;
+    }
+    if (scope->previous_logical >= 0 &&
+        scope->previous_logical < g_n_gpus &&
+        g_gpu[scope->previous_logical].device_id ==
+            scope->previous_physical) {
+        if (ds4_rocm_activate_device_context(scope->previous_logical)) {
+            return 1;
+        }
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tensor operation could not reactivate logical tier %d on "
+                "physical device %d\n",
+                scope->previous_logical, scope->previous_physical);
+        g_current_logical_tier = -1;
+        g_cublas = NULL;
+        g_cublas_ready = 0;
+        return 0;
+    }
+    if (!rocm_restore_physical_device_checked(
+                scope->previous_physical, "tensor operation")) {
+        return 0;
+    }
+    /* The saved HIP device was not a configured tensor tier, so no tier BLAS
+     * handle is valid for it. */
+    g_current_logical_tier = -1;
+    g_cublas = NULL;
+    g_cublas_ready = 0;
+    return 1;
+}
+
 extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc(uint64_t bytes) {
-    if (bytes == 0) bytes = 1;
     ds4_gpu_tensor *t = (ds4_gpu_tensor *)calloc(1, sizeof(*t));
     if (!t) return NULL;
-    if (!cuda_ok(cudaMalloc(&t->ptr, (size_t)bytes), "tensor alloc")) {
+    if (ds4_gpu_tensor_alloc_on(t, 0, bytes) != 0) {
         free(t);
         return NULL;
     }
-    t->bytes = bytes;
-    t->owner = 1;
     return t;
 }
 
@@ -5943,12 +10523,39 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_alloc_managed(uint64_t bytes) {
     if (bytes == 0) bytes = 1;
     ds4_gpu_tensor *t = (ds4_gpu_tensor *)calloc(1, sizeof(*t));
     if (!t) return NULL;
-    if (!cuda_ok(cudaMallocManaged(&t->ptr, (size_t)bytes), "managed tensor alloc")) {
+    rocm_tensor_tier_scope scope = {};
+    if (!rocm_enter_tensor_tier(0, &scope) ||
+        !cuda_ok(cudaMallocManaged(&t->ptr, (size_t)bytes),
+                 "managed tensor alloc")) {
+        if (scope.saved) (void)rocm_leave_tensor_tier(&scope);
         free(t);
         return NULL;
     }
     t->bytes = bytes;
     t->owner = 1;
+    t->device_id = 0;
+    g_gpu[0].used_bytes += (size_t)bytes;
+    if (!rocm_leave_tensor_tier(&scope)) {
+        const int physical = g_gpu[0].device_id;
+        int released = 0;
+        if (cudaSetDevice(physical) == cudaSuccess &&
+            cudaFree(t->ptr) == cudaSuccess) {
+            g_gpu[0].used_bytes -= (size_t)bytes;
+            released = 1;
+        } else {
+            (void)cudaGetLastError();
+        }
+        if (!released &&
+            !ds4_rocm_defer_tensor_owner(t->ptr, t->bytes, 0, physical)) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "fatal: cannot retain managed tensor after device "
+                    "restore failure\n");
+            abort();
+        }
+        free(t);
+        return NULL;
+    }
     return t;
 }
 
@@ -5995,12 +10602,44 @@ extern "C" ds4_gpu_tensor *ds4_gpu_tensor_view(const ds4_gpu_tensor *base, uint6
     t->ptr = (char *)base->ptr + offset;
     t->bytes = bytes;
     t->owner = 0;
+    t->device_id = base->device_id;
     return t;
 }
 
 extern "C" void ds4_gpu_tensor_free(ds4_gpu_tensor *tensor) {
     if (!tensor) return;
-    if (tensor->owner && tensor->ptr) (void)cudaFree(tensor->ptr);
+    if (tensor->owner && tensor->ptr) {
+        const int tier = rocm_tensor_tier(tensor);
+        const int physical = tier >= 0 && tier < g_n_gpus
+            ? g_gpu[tier].device_id : -1;
+        rocm_tensor_tier_scope scope = {};
+        int released = 0;
+        if (tier >= 0 && tier < g_n_gpus &&
+            g_gpu[tier].used_bytes >= tensor->bytes &&
+            rocm_enter_tensor_tier(tier, &scope)) {
+            const cudaError_t err = cudaFree(tensor->ptr);
+            if (err == cudaSuccess) {
+                g_gpu[tier].used_bytes -= (size_t)tensor->bytes;
+                released = 1;
+            } else {
+                fprintf(stderr,
+                        DS4_GPU_LOG_PREFIX
+                        "tier %d tensor free failed for %p: %s\n",
+                        tier, tensor->ptr, cudaGetErrorString(err));
+                (void)cudaGetLastError();
+            }
+            (void)rocm_leave_tensor_tier(&scope);
+        }
+        if (!released &&
+            !ds4_rocm_defer_tensor_owner(tensor->ptr, tensor->bytes,
+                                          tier, physical)) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "fatal: cannot retain failed tensor owner %p\n",
+                    tensor->ptr);
+            abort();
+        }
+    }
     free(tensor);
 }
 
@@ -6010,25 +10649,55 @@ extern "C" uint64_t ds4_gpu_tensor_bytes(const ds4_gpu_tensor *tensor) {
 
 extern "C" void *ds4_gpu_tensor_contents(ds4_gpu_tensor *tensor) {
     if (!tensor) return NULL;
-    (void)cudaDeviceSynchronize();
-    return tensor->ptr;
+    rocm_tensor_tier_scope scope = {};
+    if (!rocm_enter_tensor_tier(rocm_tensor_tier(tensor), &scope)) {
+        return NULL;
+    }
+    const int synchronized = cuda_ok(cudaDeviceSynchronize(),
+                                     "tensor contents synchronize");
+    const int restored = rocm_leave_tensor_tier(&scope);
+    return synchronized && restored ? tensor->ptr : NULL;
 }
 
 extern "C" int ds4_gpu_tensor_fill_f32(ds4_gpu_tensor *tensor, float value, uint64_t count) {
     if (!tensor || count > tensor->bytes / sizeof(float)) return 0;
     if (count == 0) return 1;
+    rocm_tensor_tier_scope scope = {};
+    if (!rocm_enter_tensor_tier(rocm_tensor_tier(tensor), &scope)) {
+        return 0;
+    }
     fill_f32_kernel<<<(count + 255u) / 256u, 256>>>((float *)tensor->ptr, count, value);
-    return cuda_ok(cudaGetLastError(), "tensor fill f32 launch");
+    const int ok = cuda_ok(cudaGetLastError(), "tensor fill f32 launch");
+    const int restored = rocm_leave_tensor_tier(&scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_tensor_write(ds4_gpu_tensor *tensor, uint64_t offset, const void *data, uint64_t bytes) {
     if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
-    return cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data, (size_t)bytes, cudaMemcpyHostToDevice), "tensor write");
+    rocm_tensor_tier_scope scope = {};
+    if (!rocm_enter_tensor_tier(rocm_tensor_tier(tensor), &scope)) {
+        return 0;
+    }
+    const int ok = cuda_ok(cudaMemcpy((char *)tensor->ptr + offset, data,
+                                      (size_t)bytes,
+                                      cudaMemcpyHostToDevice),
+                           "tensor write");
+    const int restored = rocm_leave_tensor_tier(&scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_tensor_read(const ds4_gpu_tensor *tensor, uint64_t offset, void *data, uint64_t bytes) {
     if (!tensor || !data || offset > tensor->bytes || bytes > tensor->bytes - offset) return 0;
-    return cuda_ok(cudaMemcpy(data, (const char *)tensor->ptr + offset, (size_t)bytes, cudaMemcpyDeviceToHost), "tensor read");
+    rocm_tensor_tier_scope scope = {};
+    if (!rocm_enter_tensor_tier(rocm_tensor_tier(tensor), &scope)) {
+        return 0;
+    }
+    const int ok = cuda_ok(cudaMemcpy(data, (const char *)tensor->ptr + offset,
+                                      (size_t)bytes,
+                                      cudaMemcpyDeviceToHost),
+                           "tensor read");
+    const int restored = rocm_leave_tensor_tier(&scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
@@ -6039,12 +10708,31 @@ extern "C" int ds4_gpu_tensor_copy(ds4_gpu_tensor *dst, uint64_t dst_offset,
         return 0;
     }
     if (bytes == 0) return 1;
-    return cuda_ok(cudaMemcpyAsync((char *)dst->ptr + dst_offset,
-                                   (const char *)src->ptr + src_offset,
-                                   (size_t)bytes,
-                                   cudaMemcpyDeviceToDevice,
-                                   0),
-                   "tensor copy enqueue");
+    const int dst_tier = rocm_tensor_tier(dst);
+    const int src_tier = rocm_tensor_tier(src);
+    if (dst_tier < 0 || dst_tier >= g_n_gpus ||
+        src_tier < 0 || src_tier >= g_n_gpus) {
+        return 0;
+    }
+    rocm_tensor_tier_scope scope = {};
+    if (!rocm_enter_tensor_tier(dst_tier, &scope)) return 0;
+    cudaError_t err;
+    if (dst_tier == src_tier) {
+        err = cudaMemcpyAsync((char *)dst->ptr + dst_offset,
+                              (const char *)src->ptr + src_offset,
+                              (size_t)bytes,
+                              cudaMemcpyDeviceToDevice,
+                              0);
+    } else {
+        err = hipMemcpyPeer((char *)dst->ptr + dst_offset,
+                            g_gpu[dst_tier].device_id,
+                            (const char *)src->ptr + src_offset,
+                            g_gpu[src_tier].device_id,
+                            (size_t)bytes);
+    }
+    const int ok = cuda_ok(err, "tensor copy enqueue");
+    const int restored = rocm_leave_tensor_tier(&scope);
+    return ok && restored;
 }
 
 extern "C" int ds4_gpu_begin_commands(void) { return 1; }
@@ -6054,38 +10742,121 @@ extern "C" int ds4_gpu_commands_active(void) { return 0; }
 extern "C" int ds4_gpu_signal_selected_readback_ready(uint64_t *event_value) {
     if (!event_value) return 0;
     *event_value = 0;
-    if (!g_selected_readback_event) {
-        cudaError_t err =
-            cudaEventCreateWithFlags(&g_selected_readback_event,
-                                     cudaEventDisableTiming);
-        if (err != cudaSuccess) {
-            fprintf(stderr,
-                    DS4_GPU_LOG_PREFIX "selected readback event creation failed: %s\n",
-                    cudaGetErrorString(err));
+    int tier = g_current_logical_tier;
+    if (tier < 0 || tier >= g_n_gpus || tier >= DS4_MAX_GPUS) {
+        int physical = -1;
+        if (cudaGetDevice(&physical) != cudaSuccess) {
             (void)cudaGetLastError();
             return 0;
         }
+        tier = -1;
+        for (int i = 0; i < g_n_gpus; i++) {
+            if (g_gpu[i].device_id == physical) {
+                tier = i;
+                break;
+            }
+        }
+        if (tier < 0) return 0;
     }
-    cudaError_t err = cudaEventRecord(g_selected_readback_event, 0);
+    rocm_selected_readback_context &ctx = g_selected_readback[tier];
+    const int physical = g_gpu[tier].device_id;
+    if (ctx.physical_device_valid && ctx.physical_device != physical) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d selected-readback owner changed from physical "
+                "device %d to %d without cleanup\n",
+                tier, ctx.physical_device, physical);
+        return 0;
+    }
+    if (!ctx.event) {
+        int active_physical = -1;
+        if (cudaGetDevice(&active_physical) != cudaSuccess ||
+            active_physical != physical) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d selected-readback signal expected physical "
+                    "device %d but device %d is active\n",
+                    tier, physical, active_physical);
+            (void)cudaGetLastError();
+            return 0;
+        }
+        cudaError_t err =
+            cudaEventCreateWithFlags(&ctx.event,
+                                     cudaEventDisableTiming);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d selected readback event creation failed on "
+                    "physical device %d: %s\n",
+                    tier, physical, cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            return 0;
+        }
+        ctx.physical_device = physical;
+        ctx.physical_device_valid = 1;
+    }
+    cudaError_t err = cudaEventRecord(ctx.event, 0);
     if (err != cudaSuccess) {
         fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "selected readback event record failed: %s\n",
-                cudaGetErrorString(err));
+                DS4_GPU_LOG_PREFIX
+                "tier %d selected readback event record failed on physical "
+                "device %d: %s\n",
+                tier, physical, cudaGetErrorString(err));
         (void)cudaGetLastError();
         return 0;
     }
-    *event_value = ++g_selected_readback_event_value;
+    ctx.event_value =
+        (ctx.event_value + 1u) & DS4_ROCM_SELECTED_READBACK_VALUE_MASK;
+    if (ctx.event_value == 0) ctx.event_value = 1;
+    *event_value = rocm_selected_readback_token(tier, ctx.event_value);
     return 1;
 }
-extern "C" int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *label) {
-    if (event_value == 0 || !g_selected_readback_event) return 0;
-    return cuda_ok(cudaEventSynchronize(g_selected_readback_event),
-                   label ? label : "selected readback");
+
+static int rocm_selected_readback_wait(uint64_t event_value,
+                                       const char *label) {
+    int tier = -1;
+    rocm_selected_readback_context *ctx =
+        rocm_selected_readback_context_for_token(event_value, &tier);
+    if (!ctx) return 0;
+
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    const int switched = previous != ctx->physical_device;
+    if (switched && cudaSetDevice(ctx->physical_device) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d selected readback wait cannot activate physical "
+                "device %d\n",
+                tier, ctx->physical_device);
+        (void)cudaGetLastError();
+        return 0;
+    }
+    const int waited = cuda_ok(
+        cudaEventSynchronize(ctx->event),
+        label ? label : "selected readback wait");
+    const cudaError_t restore_err = switched
+        ? cudaSetDevice(previous) : cudaSuccess;
+    if (restore_err != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "selected readback wait could not restore physical device "
+                "%d: %s\n",
+                previous, cudaGetErrorString(restore_err));
+        (void)cudaGetLastError();
+        return 0;
+    }
+    return waited;
+}
+
+extern "C" int ds4_gpu_commit_and_wait_selected_readback(
+        uint64_t event_value, const char *label) {
+    return rocm_selected_readback_wait(event_value, label);
 }
 extern "C" int ds4_gpu_wait_selected_readback_ready(uint64_t event_value, const char *label) {
-    if (event_value == 0 || !g_selected_readback_event) return 0;
-    return cuda_ok(cudaEventSynchronize(g_selected_readback_event),
-                   label ? label : "selected readback wait");
+    return rocm_selected_readback_wait(event_value, label);
 }
 extern "C" int ds4_gpu_end_commands(void) {
     return cuda_ok(cudaDeviceSynchronize(), "end commands");
@@ -6098,10 +10869,14 @@ extern "C" int ds4_gpu_set_model_map(const void *model_map, uint64_t model_size)
     const int multi_model =
         g_model_host_base != NULL &&
         (g_model_host_base != model_map || g_model_registered_size != model_size);
+    if (!cuda_q8_f16_cache_release_all()) return 0;
     cuda_model_range_release_all();
-    cuda_q8_f16_cache_release_all();
-    g_q8_f16_disabled_after_oom = 0;
-    g_q8_f16_budget_notice_printed = 0;
+    memset(g_q8_f16_disabled_after_oom, 0,
+           sizeof(g_q8_f16_disabled_after_oom));
+    memset(g_q8_f16_budget_notice_printed, 0,
+           sizeof(g_q8_f16_budget_notice_printed));
+    memset(g_q8_f16_preload_disabled, 0,
+           sizeof(g_q8_f16_preload_disabled));
     if (multi_model) {
         /*
          * MTP loads a second GGUF mapping.  Its weights are small, but on UMA
@@ -6314,9 +11089,13 @@ extern "C" int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_s
 extern "C" int ds4_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint64_t in_dim, uint64_t out_dim, const char *label) {
     if (!model_map || bytes == 0) return 1;
     if (offset > model_size || bytes > model_size - offset) return 0;
-    static int optional_q8_preload_disabled = 0;
-    if (optional_q8_preload_disabled) return 1;
     const char *cache_label = label ? label : "q8_0";
+    int logical_tier = -1;
+    int physical_device = -1;
+    if (!cuda_q8_f16_active_device(&logical_tier, &physical_device,
+                                   cache_label)) return 1;
+    (void)physical_device;
+    if (g_q8_f16_preload_disabled[logical_tier]) return 1;
     if (!cuda_q8_f16_preload_allowed(cache_label, in_dim, out_dim)) return 1;
     const int preload_transposed_b = !g_quality_mode &&
                                      strstr(cache_label, "attn_output_b") != NULL;
@@ -6337,14 +11116,50 @@ extern "C" int ds4_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_
             return 1;
         }
     }
-    optional_q8_preload_disabled = 1;
+    g_q8_f16_preload_disabled[logical_tier] = 1;
     return 1;
 }
 
-extern "C" void ds4_gpu_release_q8_f16_cache(void) {
-    cuda_q8_f16_cache_release_all();
-    g_q8_f16_disabled_after_oom = 0;
-    g_q8_f16_budget_notice_printed = 0;
+extern "C" int ds4_gpu_release_q8_f16_cache(void) {
+    if (!cuda_q8_f16_cache_release_all()) return 0;
+    memset(g_q8_f16_disabled_after_oom, 0,
+           sizeof(g_q8_f16_disabled_after_oom));
+    memset(g_q8_f16_budget_notice_printed, 0,
+           sizeof(g_q8_f16_budget_notice_printed));
+    memset(g_q8_f16_preload_disabled, 0,
+           sizeof(g_q8_f16_preload_disabled));
+    return 1;
+}
+
+extern "C" int ds4_gpu_rocm_q8_f16_cache_debug(
+        int logical_tier, uint64_t *cached_bytes,
+        int *physical_device, void **device_ptr) {
+    if (logical_tier < 0 || logical_tier >= g_n_gpus ||
+        logical_tier >= DS4_MAX_GPUS) {
+        return 0;
+    }
+    if (cached_bytes) *cached_bytes = g_q8_f16_bytes[logical_tier];
+    if (physical_device) *physical_device = -1;
+    if (device_ptr) *device_ptr = NULL;
+    if (!g_q8_f16_ranges[logical_tier].empty()) {
+        const cuda_q8_f16_range &r = g_q8_f16_ranges[logical_tier][0];
+        if (physical_device) *physical_device = r.physical_device;
+        if (device_ptr) *device_ptr = r.device_ptr;
+        return r.logical_tier == logical_tier && r.device_ptr != NULL;
+    }
+    if (!g_q8_f16_transpose_ranges[logical_tier].empty()) {
+        const cuda_q8_f16_transpose_range &r =
+            g_q8_f16_transpose_ranges[logical_tier][0];
+        if (physical_device) *physical_device = r.physical_device;
+        if (device_ptr) *device_ptr = r.device_ptr;
+        return r.logical_tier == logical_tier && r.device_ptr != NULL;
+    }
+    return 0;
+}
+
+extern "C" uint64_t ds4_gpu_rocm_q8_f16_cache_limit_debug(
+        int logical_tier) {
+    return cuda_q8_f16_cache_limit_bytes(logical_tier);
 }
 
 extern "C" void ds4_gpu_print_memory_report(const char *label) {
@@ -6357,6 +11172,13 @@ extern "C" void ds4_gpu_print_memory_report(const char *label) {
         return;
     }
     const uint64_t used_b = (uint64_t)total_b - (uint64_t)free_b;
+    int cache_tier = -1;
+    int cache_device = -1;
+    uint64_t cache_bytes = 0;
+    if (cuda_q8_f16_active_device(&cache_tier, &cache_device,
+                                  "memory report")) {
+        cache_bytes = g_q8_f16_bytes[cache_tier];
+    }
     const char *placement = cuda_model_image_bytes() ? "device_copy" : "mapped/range_cache";
     fprintf(stderr,
             DS4_GPU_LOG_PREFIX "memory %s: used=%.2f GiB free=%.2f GiB total=%.2f GiB "
@@ -6369,19 +11191,249 @@ extern "C" void ds4_gpu_print_memory_report(const char *label) {
             placement,
             (double)cuda_model_image_bytes() / 1073741824.0,
             (double)g_model_range_bytes / 1073741824.0,
-            (double)g_q8_f16_bytes / 1073741824.0,
+            (double)cache_bytes / 1073741824.0,
             (double)g_cuda_tmp_bytes / 1073741824.0);
     fprintf(stderr, "\n");
 }
 
 extern "C" void ds4_gpu_set_quality(bool quality) {
     const int new_quality_mode = quality ? 1 : 0;
-    if (g_quality_mode != new_quality_mode) {
-        g_rocm_cfg.initialized = 0;
+    if (g_n_gpus <= 0) {
+        if (g_quality_mode != new_quality_mode) {
+            g_rocm_cfg.initialized = 0;
+        }
+        g_quality_mode = new_quality_mode;
+        return;
     }
-    g_quality_mode = new_quality_mode;
-    if (g_cublas_ready) {
-        const cublasMath_t math_mode = g_quality_mode ? CUBLAS_DEFAULT_MATH : CUBLAS_TF32_TENSOR_OP_MATH;
-        (void)cublasSetMathMode(g_cublas, math_mode);
+
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "cannot save the physical device before applying quality "
+                "mode to tier handles\n");
+        (void)cudaGetLastError();
+        return;
     }
+
+    cublasMath_t old_math_mode[DS4_MAX_GPUS] = {};
+    int snapshotted[DS4_MAX_GPUS] = {};
+    int ok = 1;
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        ds4_gpu_ctx &ctx = g_gpu[tier];
+        if (!ctx.cublas_ready || !ctx.cublas) continue;
+        if (cudaSetDevice(ctx.device_id) != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d quality update cannot activate physical device "
+                    "%d\n",
+                    tier, ctx.device_id);
+            (void)cudaGetLastError();
+            ok = 0;
+            break;
+        }
+        const cublasStatus_t status = cublasGetMathMode(
+            (cublasHandle_t)ctx.cublas, &old_math_mode[tier]);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d quality snapshot failed on physical device %d: "
+                    "hipBLAS status %d; no handles changed\n",
+                    tier, ctx.device_id, (int)status);
+            ok = 0;
+            break;
+        }
+        snapshotted[tier] = 1;
+    }
+    if (!ok) {
+        (void)rocm_restore_physical_device_checked(
+            previous, "quality snapshot");
+        return;
+    }
+
+    const cublasMath_t new_math_mode =
+        ds4_rocm_blas_math_mode_for_quality(new_quality_mode);
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        if (!snapshotted[tier]) continue;
+        ds4_gpu_ctx &ctx = g_gpu[tier];
+        if (cudaSetDevice(ctx.device_id) != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d quality update cannot activate physical device "
+                    "%d\n",
+                    tier, ctx.device_id);
+            (void)cudaGetLastError();
+            ok = 0;
+            break;
+        }
+        const cublasStatus_t status = cublasSetMathMode(
+            (cublasHandle_t)ctx.cublas, new_math_mode);
+        if (status != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d quality update failed on physical device %d: "
+                    "hipBLAS status %d\n",
+                    tier, ctx.device_id, (int)status);
+            ok = 0;
+            break;
+        }
+    }
+    if (ok && !rocm_restore_physical_device_checked(
+                  previous, "quality update")) {
+        ok = 0;
+    }
+    if (ok) {
+        uint64_t generation = g_quality_apply_generation + 1u;
+        if (generation == 0) generation = 1u;
+        g_quality_apply_generation = generation;
+        for (int tier = 0; tier < g_n_gpus; tier++) {
+            if (!snapshotted[tier]) continue;
+            g_cublas_quality_mode[tier] = new_quality_mode;
+            g_cublas_quality_valid[tier] = 1;
+            g_cublas_quality_generation[tier] = generation;
+        }
+        if (g_quality_mode != new_quality_mode) {
+            g_rocm_cfg.initialized = 0;
+        }
+        g_quality_mode = new_quality_mode;
+        return;
+    }
+
+    int rollback_ok = 1;
+    for (int tier = 0; tier < g_n_gpus; tier++) {
+        if (!snapshotted[tier]) continue;
+        ds4_gpu_ctx &ctx = g_gpu[tier];
+        const cudaError_t activate_err = cudaSetDevice(ctx.device_id);
+        cublasStatus_t status = CUBLAS_STATUS_SUCCESS;
+        if (activate_err == cudaSuccess) {
+            status = cublasSetMathMode((cublasHandle_t)ctx.cublas,
+                                       old_math_mode[tier]);
+        }
+        if (activate_err != cudaSuccess || status != CUBLAS_STATUS_SUCCESS) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d quality rollback failed on physical device %d\n",
+                    tier, ctx.device_id);
+            if (activate_err != cudaSuccess) (void)cudaGetLastError();
+            g_cublas_quality_valid[tier] = 0;
+            g_cublas_quality_generation[tier] = 0;
+            rollback_ok = 0;
+        }
+    }
+    const int restored = rocm_restore_physical_device_checked(
+        previous, "quality rollback");
+    fprintf(stderr,
+            DS4_GPU_LOG_PREFIX
+            "quality mode was not applied to every initialized tier handle; "
+            "prior modes %s\n",
+            rollback_ok && restored ? "restored" : "could not be fully restored");
+}
+
+extern "C" int ds4_gpu_rocm_selected_readback_debug(
+        int logical_tier,
+        int *event_physical_device,
+        int *stream_physical_device,
+        uint64_t *last_token,
+        void **event_handle,
+        void **stream_handle) {
+    if (event_physical_device) *event_physical_device = -1;
+    if (stream_physical_device) *stream_physical_device = -1;
+    if (last_token) *last_token = 0;
+    if (event_handle) *event_handle = NULL;
+    if (stream_handle) *stream_handle = NULL;
+    if (logical_tier < 0 || logical_tier >= DS4_MAX_GPUS) return 0;
+
+    const rocm_selected_readback_context &ctx =
+        g_selected_readback[logical_tier];
+    if (!ctx.event && !ctx.stream) return 1;
+    if (!ctx.physical_device_valid || ctx.physical_device < 0) return 0;
+    if (event_physical_device && ctx.event) {
+        *event_physical_device = ctx.physical_device;
+    }
+    if (last_token && ctx.event && ctx.event_value != 0) {
+        *last_token = rocm_selected_readback_token(logical_tier,
+                                                   ctx.event_value);
+    }
+    if (event_handle) *event_handle = (void *)ctx.event;
+    if (stream_handle) *stream_handle = (void *)ctx.stream;
+    if (!ctx.stream) return 1;
+
+    int owner = -1;
+#ifdef __HIP_PLATFORM_AMD__
+    if (hipStreamGetDevice(ctx.stream, &owner) != hipSuccess) {
+        (void)hipGetLastError();
+        return 0;
+    }
+#else
+    owner = ctx.physical_device;
+#endif
+    if (stream_physical_device) *stream_physical_device = owner;
+    return owner == ctx.physical_device;
+}
+
+extern "C" int ds4_gpu_rocm_blas_quality_debug(
+        int logical_tier,
+        int *physical_device,
+        int *applied_quality,
+        int *actual_math_mode,
+        uint64_t *apply_generation,
+        void **handle) {
+    if (physical_device) *physical_device = -1;
+    if (applied_quality) *applied_quality = -1;
+    if (actual_math_mode) *actual_math_mode = -1;
+    if (apply_generation) *apply_generation = 0;
+    if (handle) *handle = NULL;
+    if (logical_tier < 0 || logical_tier >= g_n_gpus ||
+        logical_tier >= DS4_MAX_GPUS ||
+        !g_gpu[logical_tier].cublas_ready ||
+        !g_gpu[logical_tier].cublas ||
+        !g_cublas_quality_valid[logical_tier]) {
+        return 0;
+    }
+
+    int previous = -1;
+    const int owner = g_gpu[logical_tier].device_id;
+    if (cudaGetDevice(&previous) != cudaSuccess ||
+        cudaSetDevice(owner) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    cublasMath_t math_mode = CUBLAS_DEFAULT_MATH;
+    const cublasStatus_t status = cublasGetMathMode(
+        (cublasHandle_t)g_gpu[logical_tier].cublas, &math_mode);
+    const cudaError_t restore_err = cudaSetDevice(previous);
+    if (status != CUBLAS_STATUS_SUCCESS || restore_err != cudaSuccess) {
+        if (restore_err != cudaSuccess) (void)cudaGetLastError();
+        return 0;
+    }
+    if (physical_device) *physical_device = owner;
+    if (applied_quality) {
+        *applied_quality = g_cublas_quality_mode[logical_tier];
+    }
+    if (actual_math_mode) *actual_math_mode = (int)math_mode;
+    if (apply_generation) {
+        *apply_generation = g_cublas_quality_generation[logical_tier];
+    }
+    if (handle) *handle = g_gpu[logical_tier].cublas;
+    return 1;
+}
+
+extern "C" int ds4_gpu_rocm_runtime_config_debug(
+        int *quality,
+        int *ssd_streaming,
+        uint32_t *moe_decode_rpb,
+        uint32_t *moe_decode_gate_rpb,
+        uint32_t *moe_decode_down_rpb) {
+    const ds4_rocm_runtime_config *cfg = cuda_runtime_config();
+    if (!cfg) return 0;
+    if (quality) *quality = g_quality_mode;
+    if (ssd_streaming) *ssd_streaming = g_ssd_streaming_mode;
+    if (moe_decode_rpb) *moe_decode_rpb = cfg->moe_decode_rpb;
+    if (moe_decode_gate_rpb) {
+        *moe_decode_gate_rpb = cfg->moe_decode_gate_rpb;
+    }
+    if (moe_decode_down_rpb) {
+        *moe_decode_down_rpb = cfg->moe_decode_down_rpb;
+    }
+    return 1;
 }

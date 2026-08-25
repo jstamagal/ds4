@@ -125,6 +125,83 @@ __global__ static void indexer_score_one_direct_kernel(
     if (tid == 0) scores[c] = total;
 }
 
+#if DS4_ROCM_GFX1030
+__device__ __forceinline__ static float indexer_materialize_f32(float v) {
+    /* The reference kernel materializes each head contribution through LDS.
+     * Keep the wave-row path from contracting that multiply into the running
+     * total under -ffast-math; that one-rounding difference changes scores by
+     * an ULP and can perturb top-k ties. */
+    asm volatile("" : "+v"(v));
+    return v;
+}
+
+/* Decode has one query row and, at long context, tens of thousands of
+ * compressed rows.  The original direct kernel assigns all four waves in a
+ * block to one compressed row and brackets every group of four heads with
+ * block-wide barriers.  On wave32 RDNA2 that creates 32 barriers and one
+ * scheduled block per row even though the four waves never exchange dot
+ * products.
+ *
+ * Give each wave an independent compressed row instead.  A wave keeps its
+ * 128-value K row in four registers per lane, then evaluates heads in the
+ * same groups of four and the same head order as the direct kernel.  This
+ * preserves the reduction shape while amortizing block scheduling across
+ * four rows and removing all inter-wave barriers. */
+__global__ static void indexer_score_one_wave_rows_kernel(
+        float *scores,
+        const float *q,
+        const float *weights,
+        const float *index_comp,
+        uint32_t n_comp,
+        uint32_t pos0,
+        uint32_t ratio,
+        float scale,
+        int causal) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t waves_per_block = blockDim.x >> 5u;
+    const uint32_t c = blockIdx.x * waves_per_block + wave;
+    if (c >= n_comp) return;
+    if (causal) {
+        const uint32_t visible = ratio ? (pos0 + 1u) / ratio : n_comp;
+        if (c >= visible) {
+            if (lane == 0u) scores[c] = -INFINITY;
+            return;
+        }
+    }
+
+    const float4 kv =
+        ((const float4 *)(index_comp + (uint64_t)c * 128u))[lane];
+    float total = 0.0f;
+#pragma clang loop unroll(disable)
+    for (uint32_t h0 = 0; h0 < 64u; h0 += 4u) {
+        float part[4];
+#pragma unroll
+        for (uint32_t j = 0; j < 4u; j++) {
+            const uint32_t h = h0 + j;
+            const float4 qv =
+                ((const float4 *)(q + (uint64_t)h * 128u))[lane];
+            float dot = qv.x * kv.x + qv.y * kv.y +
+                        qv.z * kv.z + qv.w * kv.w;
+            dot = warp_sum_f32(dot);
+            float contribution =
+                indexer_materialize_f32(fmaxf(dot, 0.0f) * scale);
+            contribution =
+                indexer_materialize_f32(contribution * weights[h]);
+            part[j] = contribution;
+        }
+        if (lane == 0u) {
+            total = indexer_materialize_f32(total + part[0]);
+            total = indexer_materialize_f32(total + part[1]);
+            total = indexer_materialize_f32(total + part[2]);
+            total = indexer_materialize_f32(total + part[3]);
+        }
+    }
+    if (lane == 0u) scores[c] = total;
+}
+#endif
+
+#if DS4_ROCM_HAVE_WMMA
 __global__ static void indexer_scores_wmma128_kernel(
         float *scores,
         const float *q,
@@ -250,6 +327,7 @@ __global__ static void indexer_scores_wmma128_kernel(
     }
 #endif
 }
+#endif
 
 __global__ static void argmax_kernel(int32_t *out_idx, const float *logits, uint32_t n_vocab) {
     enum { THREADS = 1024 };
@@ -852,6 +930,22 @@ static int indexer_scores_launch(
     }
     if (causal && ratio == 0) return 0;
     if (n_tokens == 1u && head_dim == 128u && n_head == 64u) {
+#if DS4_ROCM_GFX1030
+        if (getenv("DS4_ROCM_DISABLE_INDEXER_DECODE_WAVE_ROWS") == NULL) {
+            constexpr uint32_t threads = 128u;
+            constexpr uint32_t rows_per_block = threads / 32u;
+            indexer_score_one_wave_rows_kernel<<<
+                    (n_comp + rows_per_block - 1u) / rows_per_block,
+                    threads>>>((float *)scores->ptr,
+                               (const float *)q->ptr,
+                               (const float *)weights->ptr,
+                               (const float *)index_comp->ptr,
+                               n_comp, pos0, ratio, scale,
+                               causal ? 1 : 0);
+            return cuda_ok(cudaGetLastError(),
+                           "indexer score one wave-rows launch");
+        }
+#endif
         indexer_score_one_direct_kernel<<<n_comp, 128>>>((float *)scores->ptr,
                                                          (const float *)q->ptr,
                                                          (const float *)weights->ptr,
@@ -860,6 +954,7 @@ static int indexer_scores_launch(
                                                          scale, causal ? 1 : 0);
         return cuda_ok(cudaGetLastError(), "indexer score one direct launch");
     }
+#if DS4_ROCM_HAVE_WMMA
     if (!g_quality_mode && head_dim == 128u && n_head == 64u) {
         dim3 grid((n_comp + 127u) / 128u, (n_tokens + 15u) / 16u, 1);
         indexer_scores_wmma128_kernel<<<grid, 256>>>((float *)scores->ptr,
@@ -870,6 +965,7 @@ static int indexer_scores_launch(
                                                      head_dim, ratio, scale, causal ? 1 : 0);
         return cuda_ok(cudaGetLastError(), "indexer scores wmma128 launch");
     }
+#endif
     dim3 grid(n_comp, n_tokens, 1);
     indexer_scores_kernel<<<grid, 256>>>((float *)scores->ptr,
                                          (const float *)q->ptr,

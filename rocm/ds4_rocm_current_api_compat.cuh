@@ -7,62 +7,109 @@ extern "C" int ds4_gpu_tensor_read_after_selected_event(
         const char *label) {
     if (!tensor || !data || offset > tensor->bytes ||
         bytes > tensor->bytes - offset ||
-        event_value == 0 ||
-        !g_selected_readback_event) {
+        event_value == 0) {
         return 0;
     }
-    if (!g_selected_readback_stream) {
+    int tier = -1;
+    rocm_selected_readback_context *ctx =
+        rocm_selected_readback_context_for_token(event_value, &tier);
+    if (!ctx || rocm_tensor_tier(tensor) != tier) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "selected readback token/tensor tier mismatch for %s\n",
+                label ? label : "selected-id readback");
+        return 0;
+    }
+
+    int previous = -1;
+    if (cudaGetDevice(&previous) != cudaSuccess) {
+        (void)cudaGetLastError();
+        return 0;
+    }
+    const int switched = previous != ctx->physical_device;
+    if (switched && cudaSetDevice(ctx->physical_device) != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "tier %d selected readback cannot activate physical device "
+                "%d for %s\n",
+                tier, ctx->physical_device,
+                label ? label : "selected-id readback");
+        (void)cudaGetLastError();
+        return 0;
+    }
+
+    int ok = 1;
+    if (!ctx->stream) {
         cudaError_t err =
-            cudaStreamCreateWithFlags(&g_selected_readback_stream,
+            cudaStreamCreateWithFlags(&ctx->stream,
                                       cudaStreamNonBlocking);
         if (err != cudaSuccess) {
             fprintf(stderr,
-                    DS4_GPU_LOG_PREFIX "selected readback stream creation failed: %s\n",
-                    cudaGetErrorString(err));
+                    DS4_GPU_LOG_PREFIX
+                    "tier %d selected readback stream creation failed on "
+                    "physical device %d: %s\n",
+                    tier, ctx->physical_device, cudaGetErrorString(err));
             (void)cudaGetLastError();
-            return 0;
+            ok = 0;
         }
     }
+    if (ok) {
+        cudaError_t err;
 #ifdef __HIP_PLATFORM_AMD__
-    cudaError_t err = hipStreamWaitEvent(g_selected_readback_stream,
-                                         g_selected_readback_event,
-                                         0);
+        err = hipStreamWaitEvent(ctx->stream, ctx->event, 0);
 #else
-    cudaError_t err = cudaStreamWaitEvent(g_selected_readback_stream,
-                                          g_selected_readback_event,
-                                          0);
+        err = cudaStreamWaitEvent(ctx->stream, ctx->event, 0);
 #endif
-    if (err != cudaSuccess) {
-        fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "selected readback stream wait failed for %s: %s\n",
-                label ? label : "selected-id readback",
-                cudaGetErrorString(err));
-        (void)cudaGetLastError();
-        return 0;
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "selected readback stream wait failed for %s: %s\n",
+                    label ? label : "selected-id readback",
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            ok = 0;
+        }
     }
-    err = cudaMemcpyAsync(data,
-                          (const char *)tensor->ptr + offset,
-                          (size_t)bytes,
-                          cudaMemcpyDeviceToHost,
-                          g_selected_readback_stream);
-    if (err != cudaSuccess) {
-        fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "selected readback copy failed for %s: %s\n",
-                label ? label : "selected-id readback",
-                cudaGetErrorString(err));
-        (void)cudaGetLastError();
-        return 0;
+    if (ok) {
+        const cudaError_t err = cudaMemcpyAsync(
+            data, (const char *)tensor->ptr + offset, (size_t)bytes,
+            cudaMemcpyDeviceToHost, ctx->stream);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "selected readback copy failed for %s: %s\n",
+                    label ? label : "selected-id readback",
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            ok = 0;
+        }
     }
-    err = cudaStreamSynchronize(g_selected_readback_stream);
-    if (err != cudaSuccess) {
-        fprintf(stderr,
-                DS4_GPU_LOG_PREFIX "selected readback sync failed for %s: %s\n",
-                label ? label : "selected-id readback",
-                cudaGetErrorString(err));
-        (void)cudaGetLastError();
-        return 0;
+    if (ok) {
+        const cudaError_t err = cudaStreamSynchronize(ctx->stream);
+        if (err != cudaSuccess) {
+            fprintf(stderr,
+                    DS4_GPU_LOG_PREFIX
+                    "selected readback sync failed for %s: %s\n",
+                    label ? label : "selected-id readback",
+                    cudaGetErrorString(err));
+            (void)cudaGetLastError();
+            ok = 0;
+        }
     }
-    return 1;
+    const cudaError_t restore_err = switched
+        ? cudaSetDevice(previous) : cudaSuccess;
+    if (restore_err != cudaSuccess) {
+        fprintf(stderr,
+                DS4_GPU_LOG_PREFIX
+                "selected readback could not restore physical device %d "
+                "after %s: %s\n",
+                previous,
+                label ? label : "selected-id readback",
+                cudaGetErrorString(restore_err));
+        (void)cudaGetLastError();
+        ok = 0;
+    }
+    return ok;
 }
 
 extern "C" int ds4_gpu_set_model_fd_for_map(int fd, const void *model_map) {
@@ -116,13 +163,18 @@ extern "C" int ds4_gpu_preload_q4_expert_tables(
     return 0;
 }
 
-extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
-    g_ssd_streaming_mode = enabled ? 1 : 0;
+extern "C" int ds4_gpu_set_ssd_streaming(bool enabled) {
+    if (!cuda_q8_f16_cache_release_all()) return 0;
     cuda_model_range_release_all();
-    cuda_q8_f16_cache_release_all();
+    const int new_mode = enabled ? 1 : 0;
+    if (g_ssd_streaming_mode != new_mode) {
+        memset(&g_rocm_cfg, 0, sizeof(g_rocm_cfg));
+    }
+    g_ssd_streaming_mode = new_mode;
     g_routed_moe_selected_override_n = 0;
     g_stream_selected_cache.loaded = 0;
     g_stream_batch_selected_cache.loaded = 0;
+    return 1;
 }
 
 extern "C" void ds4_gpu_set_glm_model(bool enabled) {

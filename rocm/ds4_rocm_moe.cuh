@@ -3,7 +3,7 @@
 // Included from the ROCm backend translation unit before
 // ds4_rocm_moe_launch.cuh so host policy/glue can keep using these static kernels directly.
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
 #include <rocwmma/rocwmma.hpp>
 #endif
 
@@ -1260,9 +1260,112 @@ __global__ static void moe_count_sorted_pairs_kernel(
     uint32_t pair = (uint32_t)((uint64_t)blockIdx.x * blockDim.x + threadIdx.x);
     if (pair >= pair_count) return;
     int32_t expert_i = selected[pair];
-    if (expert_i < 0) expert_i = 0;
+    if (expert_i < 0) return;
     if ((uint32_t)expert_i >= n_total_expert) return;
     atomicAdd(counts + (uint32_t)expert_i, 1u);
+}
+
+__global__ static void moe_compact_position_half_rocm_kernel(
+        int32_t *packed_selected,
+        float *packed_weights,
+        const int32_t *selected,
+        const float *weights,
+        uint64_t packed_pairs,
+        uint32_t source_experts,
+        uint32_t position_base,
+        uint32_t position_count) {
+    const uint64_t packed_pair =
+        (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    if (packed_pair >= packed_pairs) return;
+    const uint64_t token = packed_pair / position_count;
+    const uint32_t position =
+        (uint32_t)(packed_pair - token * position_count);
+    const uint64_t source_pair =
+        token * source_experts + position_base + position;
+    packed_selected[packed_pair] = selected[source_pair];
+    packed_weights[packed_pair] = weights[source_pair];
+}
+
+__device__ __forceinline__ static float moe_ordered_add_f32(
+        float lhs, float rhs) {
+    float result;
+    asm volatile("v_add_f32_e32 %0, %1, %2"
+                 : "=v"(result) : "v"(lhs), "v"(rhs));
+    return result;
+}
+
+__global__ static void moe_owned_slots_combine_fixed3_rocm_kernel(
+        float *out,
+        const float *home_slots,
+        const float *peer_slots,
+        const int32_t *selected,
+        uint32_t out_dim,
+        uint32_t expert_split) {
+    const uint32_t col =
+        (uint32_t)((uint64_t)blockIdx.x * blockDim.x + threadIdx.x);
+    const uint32_t row = blockIdx.y;
+    if (col >= out_dim) return;
+    out += (uint64_t)row * out_dim;
+    home_slots += (uint64_t)row * 6u * out_dim;
+    peer_slots += (uint64_t)row * 6u * out_dim;
+    selected += (uint64_t)row * 6u;
+    float value[6];
+    #pragma unroll
+    for (uint32_t slot = 0; slot < 6u; slot++) {
+        const int32_t expert = selected[slot];
+        if (expert < 0 || (uint32_t)expert >= 2u * expert_split) {
+            value[slot] = 0.0f;
+        } else {
+            const float *src = (uint32_t)expert < expert_split
+                ? home_slots : peer_slots;
+            value[slot] = src[(uint64_t)slot * out_dim + col];
+        }
+    }
+    /* This backend is built with -ffast-math.  Explicit instructions retain
+     * the two original fixed-three sums without volatile/private scratch. */
+    float first = 0.0f;
+    first = moe_ordered_add_f32(first, value[0]);
+    first = moe_ordered_add_f32(first, value[1]);
+    first = moe_ordered_add_f32(first, value[2]);
+    float second = 0.0f;
+    second = moe_ordered_add_f32(second, value[3]);
+    second = moe_ordered_add_f32(second, value[4]);
+    second = moe_ordered_add_f32(second, value[5]);
+    out[col] = moe_ordered_add_f32(first, second);
+}
+
+__global__ static void moe_cache_assigned_slots_combine3_rocm_kernel(
+        float *out,
+        const float *home_slots,
+        const float *peer_slots,
+        const int32_t *selected,
+        uint32_t home_rank_mask,
+        uint32_t out_dim) {
+    const uint32_t col =
+        (uint32_t)((uint64_t)blockIdx.x * blockDim.x + threadIdx.x);
+    if (col >= out_dim) return;
+    float value[6];
+    uint32_t home_slot = 0;
+    uint32_t peer_slot = 0;
+#pragma unroll
+    for (uint32_t rank = 0; rank < 6u; rank++) {
+        const int on_home = (home_rank_mask & (1u << rank)) != 0;
+        const uint32_t slot = on_home ? home_slot++ : peer_slot++;
+        const float *source = on_home ? home_slots : peer_slots;
+        value[rank] = selected[rank] < 0
+            ? 0.0f : source[(uint64_t)slot * out_dim + col];
+    }
+    /* Preserve the legacy fixed-half reduction tree under -ffast-math
+     * without forcing the accumulators through private memory. */
+    float first = 0.0f;
+    first = moe_ordered_add_f32(first, value[0]);
+    first = moe_ordered_add_f32(first, value[1]);
+    first = moe_ordered_add_f32(first, value[2]);
+    float second = 0.0f;
+    second = moe_ordered_add_f32(second, value[3]);
+    second = moe_ordered_add_f32(second, value[4]);
+    second = moe_ordered_add_f32(second, value[5]);
+    out[col] = moe_ordered_add_f32(first, second);
 }
 
 __global__ static void moe_prefix_sorted_pairs_kernel(
@@ -1290,7 +1393,7 @@ __global__ static void moe_scatter_sorted_pairs_kernel(
     uint32_t pair = (uint32_t)((uint64_t)blockIdx.x * blockDim.x + threadIdx.x);
     if (pair >= pair_count) return;
     int32_t expert_i = selected[pair];
-    if (expert_i < 0) expert_i = 0;
+    if (expert_i < 0) return;
     if ((uint32_t)expert_i >= n_total_expert) return;
     uint32_t pos = atomicAdd(cursors + (uint32_t)expert_i, 1u);
     sorted_pairs[pos] = pair;
@@ -1309,7 +1412,7 @@ __global__ static void moe_scatter_sorted_pairs_deterministic_kernel(
     uint32_t pos = offsets[expert];
     for (uint32_t pair = 0; pair < pair_count; pair++) {
         int32_t expert_i = selected[pair];
-        if (expert_i < 0) expert_i = 0;
+        if (expert_i < 0) continue;
         if ((uint32_t)expert_i == expert) sorted_pairs[pos++] = pair;
     }
 }
@@ -2792,7 +2895,21 @@ __global__ static void moe_gate_up_mid_decode_mxfp4_qwarp32_kernel(
     const uint32_t tok = pair / n_expert;
     const uint32_t slot = pair - tok * n_expert;
     int32_t expert_i = selected[(uint64_t)tok * n_expert + slot];
-    if (expert_i < 0) expert_i = 0;
+    if (expert_i < 0) {
+        for (uint32_t rr = 0; rr < rows_per_wave; rr++) {
+            const uint32_t row = first_row + rr;
+            if (row < expert_mid_dim && lane == 0u) {
+                const uint64_t off =
+                    (uint64_t)pair * expert_mid_dim + row;
+                if (write_aux) {
+                    gate_out[off] = 0.0f;
+                    up_out[off] = 0.0f;
+                }
+                mid_out[off] = 0.0f;
+            }
+        }
+        return;
+    }
     const uint32_t expert = (uint32_t)expert_i;
     const cuda_block_q8_K *xqb = xq + (uint64_t)tok * xq_blocks;
     float gate[rows_per_wave] = {0.0f};
@@ -2906,6 +3023,77 @@ __global__ static void moe_gate_up_mid_q2K_decode_q8_qwarp32_kernel(
     }
 }
 
+/* Pointer-addressed twin of the production Q8_K decode kernel above.  Dynamic
+ * RAM/SSD experts already live in persistent LRU slots, so selected contains a
+ * compact slot-table index rather than an offset into one copied weight image.
+ * Keep the arithmetic and launch geometry identical to the contiguous kernel;
+ * only the two base-address lookups differ. */
+__global__ static void moe_gate_up_mid_q2K_decode_q8_qwarp32_ptrs_kernel(
+        float *gate_out,
+        float *up_out,
+        float *mid_out,
+        const char * const *gate_slots,
+        const char * const *up_slots,
+        const cuda_block_q8_K *xq,
+        const int32_t *selected,
+        const float *weights,
+        uint64_t gate_row_bytes,
+        uint32_t xq_blocks,
+        uint32_t expert_mid_dim,
+        uint32_t n_expert,
+        uint32_t write_aux,
+        float clamp) {
+    const uint32_t lane = threadIdx.x & 15u;
+    const uint32_t row_lane = threadIdx.x >> 4u;
+    const uint32_t pair = blockIdx.y;
+    const uint32_t tok = pair / n_expert;
+    const uint32_t slot = pair - tok * n_expert;
+    int32_t compact_i = selected[(uint64_t)tok * n_expert + slot];
+    if (compact_i < 0) compact_i = 0;
+    const char *gate_base = gate_slots[(uint32_t)compact_i];
+    const char *up_base = up_slots[(uint32_t)compact_i];
+    if (!gate_base || !up_base) return;
+    const cuda_block_q8_K *xqb = xq + (uint64_t)tok * xq_blocks;
+    __shared__ cuda_block_q8_K sxq[16];
+    if (xq_blocks <= 16u) {
+        for (uint32_t i = threadIdx.x; i < xq_blocks; i += blockDim.x) {
+            sxq[i] = xqb[i];
+        }
+        __syncthreads();
+        xqb = sxq;
+    }
+    for (uint32_t rr = 0; rr < 16u; rr++) {
+        const uint32_t row = blockIdx.x * 256u + row_lane + rr * 16u;
+        if (row >= expert_mid_dim) continue;
+        const cuda_block_q2_K *gr = (const cuda_block_q2_K *)(
+                gate_base + (uint64_t)row * gate_row_bytes);
+        const cuda_block_q2_K *ur = (const cuda_block_q2_K *)(
+                up_base + (uint64_t)row * gate_row_bytes);
+        float gate = 0.0f;
+        float up = 0.0f;
+        for (uint32_t b = lane; b < xq_blocks; b += 16u) {
+            gate += dev_dot_q2_K_q8_K_block(gr + b, xqb + b);
+            up += dev_dot_q2_K_q8_K_block(ur + b, xqb + b);
+        }
+        gate = half_warp_sum_f32(gate, lane);
+        up = half_warp_sum_f32(up, lane);
+        if (lane == 0u) {
+            if (clamp > 1.0e-6f) {
+                if (gate > clamp) gate = clamp;
+                if (up > clamp) up = clamp;
+                if (up < -clamp) up = -clamp;
+            }
+            const uint64_t off = (uint64_t)pair * expert_mid_dim + row;
+            if (write_aux) {
+                gate_out[off] = gate;
+                up_out[off] = up;
+            }
+            mid_out[off] = (gate / (1.0f + expf(-gate))) * up *
+                weights[(uint64_t)tok * n_expert + slot];
+        }
+    }
+}
+
 __global__ static void moe_down_sum6_qwarp32_kernel(
         float *out,
         const char *down_base,
@@ -2994,6 +3182,81 @@ __global__ static void moe_down_sum6_qwarp32_ptrs_batch_kernel(
     if (lane == 0) out[(uint64_t)tok * out_dim + row] = total;
 }
 
+/* Local two-tier decode gives each card exactly three top-k positions.  Keep a
+ * separate fixed-three kernel for that contract: fully unrolling the generic
+ * maximum-eight loop makes gfx1030 spill its Q2_K dot-product state to scratch
+ * even though five copies are dead at runtime.  A real loop preserves slot
+ * order (and therefore the decode result) while letting the compiler reuse one
+ * dot-product body without a private segment. */
+__global__ static void moe_down_sum3_qwarp32_ptrs_decode_kernel(
+        float *out,
+        const char * const *down_slots,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    if (row >= out_dim) return;
+    float total = 0.0f;
+    #pragma unroll 1
+    for (uint32_t slot = 0; slot < 3u; slot++) {
+        int32_t compact_i = selected[slot];
+        if (compact_i < 0) compact_i = 0;
+        const char *down_base = down_slots[(uint32_t)compact_i];
+        if (!down_base) continue;
+        const cuda_block_q2_K *wr =
+            (const cuda_block_q2_K *)(down_base +
+                                      (uint64_t)row * down_row_bytes);
+        const cuda_block_q8_K *xq =
+            midq + (uint64_t)slot * midq_blocks;
+        float acc = 0.0f;
+        for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+            acc += dev_dot_q2_K_q8_K_block(wr + b, xq + b);
+        }
+        acc = quarter_warp_sum_f32(acc, lane);
+        if (lane == 0) total = moe_ordered_add_f32(total, acc);
+    }
+    if (lane == 0) out[row] = total;
+}
+
+/* Cache-aware decode reorders three original ranks onto each tier.  Emit the
+ * three weighted expert contributions separately so the home tier can later
+ * restore the exact six-rank reduction order. */
+__global__ static void moe_down_slots3_qwarp32_ptrs_decode_kernel(
+        float *slots_out,
+        const char * const *down_slots,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    const uint32_t slot = blockIdx.y;
+    if (row >= out_dim || slot >= 3u) return;
+    float acc = 0.0f;
+    const int32_t compact_i = selected[slot];
+    if (compact_i >= 0) {
+        const char *down_base = down_slots[(uint32_t)compact_i];
+        if (down_base) {
+            const cuda_block_q2_K *wr =
+                (const cuda_block_q2_K *)(down_base +
+                    (uint64_t)row * down_row_bytes);
+            const cuda_block_q8_K *xq =
+                midq + (uint64_t)slot * midq_blocks;
+            for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+                acc += dev_dot_q2_K_q8_K_block(wr + b, xq + b);
+            }
+            acc = quarter_warp_sum_f32(acc, lane);
+        }
+    }
+    if (lane == 0u) {
+        slots_out[(uint64_t)slot * out_dim + row] = acc;
+    }
+}
+
 /* GLM's routed-IQ2 layout uses IQ2_XXS for the down projection as well as
  * gate/up.  One 8-lane subgroup owns an output row and accumulates all routed
  * experts for a token.  This mirrors the Q2_K direct-sum path above while
@@ -3049,6 +3312,7 @@ __global__ static void moe_down_iq2_sum_qwarp32_ptrs_batch_kernel(
     const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
     const uint32_t tok = blockIdx.y;
     if (row >= out_dim || tok >= n_tokens) return;
+    /* Assigned TP reconstructs this same fixed-half tree. */
     float total = 0.0f;
 #pragma unroll
     for (uint32_t slot = 0; slot < DS4_ROCM_N_EXPERT_USED; slot++) {
@@ -3067,9 +3331,44 @@ __global__ static void moe_down_iq2_sum_qwarp32_ptrs_batch_kernel(
             acc += dev_dot_iq2_xxs_q8_K_block(wr + b, xq + b);
         }
         acc = quarter_warp_sum_f32(acc, lane);
-        if (lane == 0u) total += acc;
+        if (lane == 0u) total = moe_ordered_add_f32(total, acc);
     }
-    if (lane == 0u) out[(uint64_t)tok * out_dim + row] = total;
+    if (lane == 0u) {
+        out[(uint64_t)tok * out_dim + row] = total;
+    }
+}
+
+__global__ static void moe_down_iq2_slots3_qwarp32_ptrs_decode_kernel(
+        float *slots_out,
+        const char * const *down_slots,
+        const cuda_block_q8_K *midq,
+        const int32_t *selected,
+        uint64_t down_row_bytes,
+        uint32_t midq_blocks,
+        uint32_t out_dim) {
+    const uint32_t lane = threadIdx.x & 7u;
+    const uint32_t row = blockIdx.x * 32u + (threadIdx.x >> 3u);
+    const uint32_t slot = blockIdx.y;
+    if (row >= out_dim || slot >= 3u) return;
+    float acc = 0.0f;
+    const int32_t compact_i = selected[slot];
+    if (compact_i >= 0) {
+        const char *down = down_slots[(uint32_t)compact_i];
+        if (down) {
+            const cuda_block_iq2_xxs *wr =
+                (const cuda_block_iq2_xxs *)(down +
+                    (uint64_t)row * down_row_bytes);
+            const cuda_block_q8_K *xq =
+                midq + (uint64_t)slot * midq_blocks;
+            for (uint32_t b = lane; b < midq_blocks; b += 8u) {
+                acc += dev_dot_iq2_xxs_q8_K_block(wr + b, xq + b);
+            }
+            acc = quarter_warp_sum_f32(acc, lane);
+        }
+    }
+    if (lane == 0u) {
+        slots_out[(uint64_t)slot * out_dim + row] = acc;
+    }
 }
 
 __global__ static void moe_down_q4K_sum6_qwarp32_kernel(
@@ -3132,7 +3431,7 @@ __global__ static void moe_down_mxfp4_sum6_qwarp32_kernel(
     for (uint32_t slot = 0; slot < DS4_ROCM_N_EXPERT_USED; slot++) {
         if (slot >= n_expert) continue;
         int32_t expert_i = token_selected[slot];
-        if (expert_i < 0) expert_i = 0;
+        if (expert_i < 0) continue;
         const cuda_block_q8_K *xq = token_midq + (uint64_t)slot * midq_blocks;
         for (uint32_t mb = block_lane; mb < mxfp4_blocks; mb += 16u) {
             const cuda_block_q8_K *yb = xq + (mb >> 3u);
@@ -3885,6 +4184,27 @@ __global__ static void moe_sum_kernel(float *out, const float *down, uint32_t ou
     out[gid] = acc;
 }
 
+/* CPU-RAM TP marks the pairs owned by the other card with selected=-1.  The
+ * expert-batched down kernels intentionally do not write those slots, so the
+ * reduction must ignore them rather than read stale scratch contents. */
+__global__ static void moe_sum_selected_kernel(
+        float *out, const float *down, const int32_t *selected,
+        uint32_t out_dim, uint32_t n_expert, uint32_t n_tokens) {
+    const uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t n = (uint64_t)n_tokens * out_dim;
+    if (gid >= n) return;
+    const uint32_t tok = gid / out_dim;
+    const uint32_t row = gid - (uint64_t)tok * out_dim;
+    float acc = 0.0f;
+    for (uint32_t e = 0; e < n_expert; e++) {
+        const uint64_t pair = (uint64_t)tok * n_expert + e;
+        if (selected[pair] >= 0) {
+            acc += down[pair * out_dim + row];
+        }
+    }
+    out[gid] = acc;
+}
+
 __global__ static void moe_sum_f16_kernel(float *out, const half *down_h, uint32_t out_dim, uint32_t n_expert, uint32_t n_tokens) {
     uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
     uint64_t n = (uint64_t)n_tokens * out_dim;
@@ -3893,6 +4213,24 @@ __global__ static void moe_sum_f16_kernel(float *out, const half *down_h, uint32
     uint32_t row = gid - (uint64_t)tok * out_dim;
     float acc = 0.0f;
     for (uint32_t e = 0; e < n_expert; e++) acc += __half2float(down_h[((uint64_t)tok * n_expert + e) * out_dim + row]);
+    out[gid] = acc;
+}
+
+__global__ static void moe_sum_selected_f16_kernel(
+        float *out, const half *down_h, const int32_t *selected,
+        uint32_t out_dim, uint32_t n_expert, uint32_t n_tokens) {
+    const uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint64_t n = (uint64_t)n_tokens * out_dim;
+    if (gid >= n) return;
+    const uint32_t tok = gid / out_dim;
+    const uint32_t row = gid - (uint64_t)tok * out_dim;
+    float acc = 0.0f;
+    for (uint32_t e = 0; e < n_expert; e++) {
+        const uint64_t pair = (uint64_t)tok * n_expert + e;
+        if (selected[pair] >= 0) {
+            acc += __half2float(down_h[pair * out_dim + row]);
+        }
+    }
     out[gid] = acc;
 }
 
@@ -3908,6 +4246,32 @@ __global__ static void moe_sum_f16x2_kernel(float *out, const half *down_h, uint
     for (uint32_t e = 0; e < n_expert; e++) {
         const uint64_t off = ((uint64_t)tok * n_expert + e) * out_dim + row;
         const float2 v = __half22float2(*reinterpret_cast<const __half2 *>(down_h + off));
+        acc0 += v.x;
+        acc1 += v.y;
+    }
+    const uint64_t out_off = (uint64_t)tok * out_dim + row;
+    out[out_off] = acc0;
+    out[out_off + 1u] = acc1;
+}
+
+__global__ static void moe_sum_selected_f16x2_kernel(
+        float *out, const half *down_h, const int32_t *selected,
+        uint32_t out_dim, uint32_t n_expert, uint32_t n_tokens) {
+    const uint64_t gid = (uint64_t)blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t out_dim2 = out_dim >> 1u;
+    const uint64_t n2 = (uint64_t)n_tokens * out_dim2;
+    if (gid >= n2) return;
+    const uint32_t tok = gid / out_dim2;
+    const uint32_t row =
+        (uint32_t)(gid - (uint64_t)tok * out_dim2) << 1u;
+    float acc0 = 0.0f;
+    float acc1 = 0.0f;
+    for (uint32_t e = 0; e < n_expert; e++) {
+        const uint64_t pair = (uint64_t)tok * n_expert + e;
+        if (selected[pair] < 0) continue;
+        const uint64_t off = pair * out_dim + row;
+        const float2 v = __half22float2(
+            *reinterpret_cast<const __half2 *>(down_h + off));
         acc0 += v.x;
         acc1 += v.y;
     }
@@ -4492,6 +4856,52 @@ __global__ static void moe_down_q2K_sum_rows_w32_ptrs_batch_kernel(
     if (lane == 0u) out[(uint64_t)tok * out_dim + row] = acc;
 }
 
+__global__ static void moe_down_q2K_slots3_rows_w32_ptrs_decode_kernel(
+        float *slots_out,
+        const char * const *down_slots,
+        const float *mid,
+        const int32_t *selected,
+        uint32_t expert_mid_dim,
+        uint32_t out_dim,
+        uint64_t down_row_bytes) {
+    const uint32_t tid = threadIdx.x;
+    const uint32_t lane = tid & 31u;
+    const uint32_t wave = tid >> 5u;
+    const uint32_t rows_per_block = blockDim.x >> 5u;
+    const uint32_t row = blockIdx.x * rows_per_block + wave;
+    const uint32_t slot = blockIdx.y;
+    if (row >= out_dim || slot >= 3u || rows_per_block == 0u) return;
+
+    float acc = 0.0f;
+    const int32_t compact_i = selected[slot];
+    if (compact_i >= 0) {
+        const char *down_base = down_slots[(uint32_t)compact_i];
+        if (down_base) {
+            const unsigned char *dr =
+                (const unsigned char *)down_base +
+                (uint64_t)row * down_row_bytes;
+            const float *mr = mid + (uint64_t)slot * expert_mid_dim;
+            const uint32_t nb = expert_mid_dim >> 8u;
+            for (uint32_t b = 0; b < nb; b++) {
+                const unsigned char *db = dr + (uint64_t)b * 84u;
+                float d, dmin;
+                q2_K_scale_broadcast_w32(db, &d, &dmin);
+                const uint64_t mbase = (uint64_t)b * 256u;
+#pragma unroll
+                for (uint32_t kk = 0; kk < 8u; kk++) {
+                    const uint32_t i = lane + (kk << 5u);
+                    acc += q2_K_dequant_256_scaled_w32(
+                               db, lane, kk, d, dmin) * mr[mbase + i];
+                }
+            }
+            acc = warp_sum_f32(acc);
+        }
+    }
+    if (lane == 0u) {
+        slots_out[(uint64_t)slot * out_dim + row] = acc;
+    }
+}
+
 template <uint32_t PAIR_TILE, bool OUT_F16=false>
 __global__ static void moe_gate_up_mid_q2K_expert_batch_sharedx_kernel(
         float *mid_out,
@@ -4689,7 +5099,7 @@ __global__ static void moe_down_q2K_expert_batch_sharedmid_kernel(
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
 __device__ __forceinline__ static float iq2_xxs_dequant_256_direct(const unsigned char *blk, uint32_t i) {
     const uint16_t d_bits = (uint16_t)blk[0] | ((uint16_t)blk[1] << 8);
     const uint16_t *q2 = reinterpret_cast<const uint16_t *>(blk + 2u);
