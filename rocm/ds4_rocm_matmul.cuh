@@ -387,7 +387,7 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
         return cuda_ok(cudaGetLastError(), "matmul_q8_0 f32 warp launch");
     }
     if (n_tok > 1) {
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
         if (!g_quality_mode && (in_dim % 32u) == 0u &&
             out_dim >= 1024u &&
             n_tok >= 256u &&
@@ -526,6 +526,335 @@ static int cuda_matmul_q8_0_tensor_labeled(ds4_gpu_tensor *out, const void *mode
 extern "C" int ds4_gpu_matmul_q8_0_tensor(ds4_gpu_tensor *out, const void *model_map, uint64_t model_size, uint64_t weight_offset, uint64_t in_dim, uint64_t out_dim, const ds4_gpu_tensor *x, uint64_t n_tok) {
     return cuda_matmul_q8_0_tensor_labeled(out, model_map, model_size, weight_offset,
                                            in_dim, out_dim, x, n_tok, "q8_0");
+}
+
+/* Each wave owns one output row and each lane owns Q8 blocks rather than
+ * individual K elements.  On RDNA2 that turns every 32-value block into
+ * eight packed v_dot4_i32_i8 operations while retaining the same per-block
+ * activation quantization as the ordinary Q8 projection. */
+__global__ static void rocm_matmul_q8_0_kslice_preq_rows_w32_kernel(
+        float *out,
+        const unsigned char *w,
+        const int8_t *xq,
+        const float *xscale,
+        uint64_t out_dim,
+        uint64_t full_blocks,
+        uint64_t block_start,
+        uint64_t slice_blocks) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t rows_per_block = blockDim.x >> 5u;
+    const uint64_t row =
+        (uint64_t)blockIdx.x * rows_per_block + wave;
+    const uint64_t token = (uint64_t)blockIdx.y;
+    if (row >= out_dim) return;
+
+    const unsigned char *wr =
+        w + (row * full_blocks + block_start) * 34u;
+    const int8_t *xqr = xq + token * slice_blocks * 32u;
+    const float *xsr = xscale + token * slice_blocks;
+    float acc = 0.0f;
+    for (uint64_t b = lane; b < slice_blocks; b += 32u) {
+        const unsigned char *block = wr + b * 34u;
+        const int8_t *qs = (const int8_t *)(block + 2u);
+        const int8_t *xqb = xqr + b * 32u;
+        const int dot = dot_i8_block(qs, xqb, 32u, 1);
+        acc += __half2float(*(const __half *)block) * xsr[b] *
+               (float)dot;
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) out[token * out_dim + row] = acc;
+}
+
+/* Decode-only TP tail: materialize the local B projection for diagnostics,
+ * add the peer B partial, then expand the canonical block value back into
+ * the HC residual lanes.  The Q8 reduction is identical to the ordinary
+ * K-slice kernel.  HC destinations are distributed over wave lanes so the
+ * production four-HC case does not serialize its residual mix on lane 0. */
+__global__ static void
+rocm_matmul_q8_0_kslice_hc_expand_add_preq_rows_w32_kernel(
+        float *out_hc,
+        float *block_out,
+        const float *block_add,
+        const float *residual_hc,
+        const float *split,
+        const unsigned char *w,
+        const int8_t *xq,
+        const float *xscale,
+        uint64_t out_dim,
+        uint64_t full_blocks,
+        uint64_t block_start,
+        uint64_t slice_blocks,
+        uint32_t n_embd,
+        uint32_t n_hc) {
+    const uint32_t lane = threadIdx.x & 31u;
+    const uint32_t wave = threadIdx.x >> 5u;
+    const uint32_t rows_per_block = blockDim.x >> 5u;
+    const uint64_t row =
+        (uint64_t)blockIdx.x * rows_per_block + wave;
+    if (row >= out_dim) return;
+
+    const unsigned char *wr =
+        w + (row * full_blocks + block_start) * 34u;
+    float acc = 0.0f;
+    for (uint64_t b = lane; b < slice_blocks; b += 32u) {
+        const unsigned char *block = wr + b * 34u;
+        const int8_t *qs = (const int8_t *)(block + 2u);
+        const int8_t *xqb = xq + b * 32u;
+        const int dot = dot_i8_block(qs, xqb, 32u, 1);
+        acc += __half2float(*(const __half *)block) * xscale[b] *
+               (float)dot;
+    }
+    acc = warp_sum_f32(acc);
+    if (lane == 0u) block_out[row] = acc;
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const float block_v = __shfl(acc, 0, 32) + block_add[row];
+#else
+    const float block_v =
+        __shfl_sync(FULL_WARP_MASK, acc, 0, 32) + block_add[row];
+#endif
+    const float *post = split + n_hc;
+    const float *comb = split + 2u * n_hc;
+    for (uint32_t dst_hc = lane; dst_hc < n_hc; dst_hc += 32u) {
+        float hc_acc = block_v * post[dst_hc];
+        for (uint32_t src_hc = 0u; src_hc < n_hc; src_hc++) {
+            hc_acc +=
+                comb[(uint64_t)src_hc * n_hc + dst_hc] *
+                residual_hc[(uint64_t)src_hc * n_embd + row];
+        }
+        out_hc[(uint64_t)dst_hc * n_embd + row] = hc_acc;
+    }
+}
+
+extern "C" int ds4_gpu_matmul_q8_0_kslice_rows_tensor(
+        ds4_gpu_tensor *out,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t weight_offset,
+        uint64_t full_in_dim,
+        uint64_t out_dim,
+        uint64_t k_off,
+        uint64_t k_cnt,
+        const ds4_gpu_tensor *x,
+        uint64_t n_rows) {
+    if (!out || !x || !model_map || full_in_dim == 0u || out_dim == 0u ||
+        k_cnt == 0u || n_rows == 0u || out_dim > UINT32_MAX ||
+        n_rows > UINT32_MAX || (k_off & 31u) != 0u ||
+        (k_cnt & 31u) != 0u || k_off > full_in_dim ||
+        k_cnt > full_in_dim - k_off ||
+        rocm_tensor_tier(out) != rocm_tensor_tier(x)) {
+        return 0;
+    }
+
+    const uint64_t full_blocks =
+        full_in_dim / 32u + (full_in_dim % 32u != 0u);
+    const uint64_t block_start = k_off / 32u;
+    const uint64_t slice_blocks = k_cnt / 32u;
+    uint64_t row_bytes = 0u, weight_bytes = 0u;
+    uint64_t x_elems = 0u, out_elems = 0u;
+    if (slice_blocks > UINT32_MAX || weight_offset > model_size ||
+        !cuda_u64_mul_checked(full_blocks, 34u, &row_bytes) ||
+        !cuda_u64_mul_checked(out_dim, row_bytes, &weight_bytes) ||
+        weight_bytes > model_size - weight_offset ||
+        !cuda_u64_mul_checked(n_rows, k_cnt, &x_elems) ||
+        !cuda_u64_mul_checked(n_rows, out_dim, &out_elems) ||
+        !cuda_tensor_has_f32(x, x_elems) ||
+        !cuda_tensor_has_f32(out, out_elems)) {
+        return 0;
+    }
+
+    int previous_tier = -1;
+    const int tier = rocm_tensor_tier(out);
+    if (!rocm_enter_tensor_tier(tier, &previous_tier)) return 0;
+
+    const unsigned char *wptr =
+        (const unsigned char *)cuda_model_range_ptr(
+            model_map, weight_offset, weight_bytes, "q8_0_kslice");
+    if (!wptr) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+
+    uint64_t quant_blocks = 0u, xq_bytes = 0u, scale_bytes = 0u;
+    uint64_t scale_offset = 0u, tmp_bytes = 0u;
+    if (!cuda_u64_mul_checked(n_rows, slice_blocks, &quant_blocks) ||
+        !cuda_u64_mul_checked(quant_blocks, 32u, &xq_bytes) ||
+        xq_bytes > UINT64_MAX - 15u ||
+        !cuda_u64_mul_checked(quant_blocks, sizeof(float), &scale_bytes)) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    scale_offset = (xq_bytes + 15u) & ~15ull;
+    if (!cuda_u64_add_checked(scale_offset, scale_bytes, &tmp_bytes)) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    void *tmp = cuda_tmp_alloc(tmp_bytes, "q8_0 kslice prequant");
+    if (!tmp) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    int8_t *xq = (int8_t *)tmp;
+    float *xscale = (float *)((char *)tmp + scale_offset);
+
+    const dim3 qgrid((unsigned)slice_blocks, (unsigned)n_rows, 1u);
+    quantize_q8_0_f32_kernel<<<qgrid, 32u>>>(
+        xq, xscale, (const float *)x->ptr, k_cnt, slice_blocks);
+    int ok = cuda_ok(cudaGetLastError(),
+                     "matmul_q8_0_kslice quantize launch");
+    if (ok) {
+        /* One wave per block was measurably fastest for the production
+         * 8192x4096 attention-expand slice on gfx1030.  Keep an override for
+         * profiling other wave32 targets without changing semantics. */
+        const uint32_t rows_per_block =
+            cuda_rows_per_block_env_or_default("DS4_ROCM_TP_Q8_RPB", 1u);
+        const dim3 grid(
+            (unsigned)((out_dim + rows_per_block - 1u) / rows_per_block),
+            (unsigned)n_rows,
+            1u);
+        rocm_matmul_q8_0_kslice_preq_rows_w32_kernel<<<
+            grid, rows_per_block * 32u>>>(
+                (float *)out->ptr,
+                wptr,
+                xq,
+                xscale,
+                out_dim,
+                full_blocks,
+                block_start,
+                slice_blocks);
+        ok = cuda_ok(cudaGetLastError(),
+                     "matmul_q8_0_kslice launch");
+    }
+    rocm_leave_tensor_tier(previous_tier);
+    return ok;
+}
+
+extern "C" int ds4_gpu_matmul_q8_0_kslice_hc_expand_add_tensor(
+        ds4_gpu_tensor *out_hc,
+        ds4_gpu_tensor *block_out,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t weight_offset,
+        uint64_t full_in_dim,
+        uint64_t out_dim,
+        uint64_t k_off,
+        uint64_t k_cnt,
+        const ds4_gpu_tensor *x,
+        const ds4_gpu_tensor *block_add,
+        const ds4_gpu_tensor *residual_hc,
+        const ds4_gpu_tensor *split,
+        uint32_t n_embd,
+        uint32_t n_hc) {
+    if (!out_hc || !block_out || !x || !block_add || !residual_hc ||
+        !split || !model_map || full_in_dim == 0u || out_dim == 0u ||
+        k_cnt == 0u || n_embd == 0u || n_hc == 0u ||
+        out_dim != (uint64_t)n_embd || (k_off & 31u) != 0u ||
+        (k_cnt & 31u) != 0u || k_off > full_in_dim ||
+        k_cnt > full_in_dim - k_off) {
+        return 0;
+    }
+    const int tier = rocm_tensor_tier(out_hc);
+    if (rocm_tensor_tier(block_out) != tier ||
+        rocm_tensor_tier(x) != tier ||
+        rocm_tensor_tier(block_add) != tier ||
+        rocm_tensor_tier(residual_hc) != tier ||
+        rocm_tensor_tier(split) != tier) {
+        return 0;
+    }
+
+    const uint64_t full_blocks =
+        full_in_dim / 32u + (full_in_dim % 32u != 0u);
+    const uint64_t block_start = k_off / 32u;
+    const uint64_t slice_blocks = k_cnt / 32u;
+    uint64_t row_bytes = 0u, weight_bytes = 0u;
+    uint64_t hc_elems = 0u, hc_square = 0u;
+    uint64_t twice_hc = 0u, split_elems = 0u;
+    if (slice_blocks > UINT32_MAX || weight_offset > model_size ||
+        !cuda_u64_mul_checked(full_blocks, 34u, &row_bytes) ||
+        !cuda_u64_mul_checked(out_dim, row_bytes, &weight_bytes) ||
+        weight_bytes > model_size - weight_offset ||
+        !cuda_u64_mul_checked(n_hc, n_embd, &hc_elems) ||
+        !cuda_u64_mul_checked(n_hc, n_hc, &hc_square) ||
+        !cuda_u64_mul_checked(n_hc, 2u, &twice_hc) ||
+        !cuda_u64_add_checked(twice_hc, hc_square, &split_elems) ||
+        !cuda_tensor_has_f32(x, k_cnt) ||
+        !cuda_tensor_has_f32(block_out, out_dim) ||
+        !cuda_tensor_has_f32(block_add, out_dim) ||
+        !cuda_tensor_has_f32(residual_hc, hc_elems) ||
+        !cuda_tensor_has_f32(split, split_elems) ||
+        !cuda_tensor_has_f32(out_hc, hc_elems)) {
+        return 0;
+    }
+
+    int previous_tier = -1;
+    if (!rocm_enter_tensor_tier(tier, &previous_tier)) return 0;
+    const unsigned char *wptr =
+        (const unsigned char *)cuda_model_range_ptr(
+            model_map,
+            weight_offset,
+            weight_bytes,
+            "q8_0_kslice_hc_expand_add");
+    if (!wptr) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+
+    uint64_t xq_bytes = 0u, scale_bytes = 0u;
+    uint64_t scale_offset = 0u, tmp_bytes = 0u;
+    if (!cuda_u64_mul_checked(slice_blocks, 32u, &xq_bytes) ||
+        xq_bytes > UINT64_MAX - 15u ||
+        !cuda_u64_mul_checked(slice_blocks, sizeof(float), &scale_bytes)) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    scale_offset = (xq_bytes + 15u) & ~15ull;
+    if (!cuda_u64_add_checked(scale_offset, scale_bytes, &tmp_bytes)) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    void *tmp = cuda_tmp_alloc(tmp_bytes,
+                               "q8_0 kslice HC expand prequant");
+    if (!tmp) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    int8_t *xq = (int8_t *)tmp;
+    float *xscale = (float *)((char *)tmp + scale_offset);
+    quantize_q8_0_f32_kernel<<<(unsigned)slice_blocks, 32u>>>(
+        xq,
+        xscale,
+        (const float *)x->ptr,
+        k_cnt,
+        slice_blocks);
+    int ok = cuda_ok(cudaGetLastError(),
+                     "matmul_q8_0_kslice_hc_expand_add quantize launch");
+    if (ok) {
+        const uint32_t rows_per_block =
+            cuda_rows_per_block_env_or_default(
+                "DS4_ROCM_TP_HC_RPB", 1u);
+        rocm_matmul_q8_0_kslice_hc_expand_add_preq_rows_w32_kernel<<<
+            (unsigned)((out_dim + rows_per_block - 1u) / rows_per_block),
+            rows_per_block * 32u>>>(
+                (float *)out_hc->ptr,
+                (float *)block_out->ptr,
+                (const float *)block_add->ptr,
+                (const float *)residual_hc->ptr,
+                (const float *)split->ptr,
+                wptr,
+                xq,
+                xscale,
+                out_dim,
+                full_blocks,
+                block_start,
+                slice_blocks,
+                n_embd,
+                n_hc);
+        ok = cuda_ok(
+            cudaGetLastError(),
+            "matmul_q8_0_kslice_hc_expand_add launch");
+    }
+    rocm_leave_tensor_tier(previous_tier);
+    return ok;
 }
 
 extern "C" int ds4_gpu_matmul_q8_0_decode_mpp_tensor(

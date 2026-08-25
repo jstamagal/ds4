@@ -116,13 +116,14 @@ extern "C" int ds4_gpu_preload_q4_expert_tables(
     return 0;
 }
 
-extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
-    g_ssd_streaming_mode = enabled ? 1 : 0;
+extern "C" int ds4_gpu_set_ssd_streaming(bool enabled) {
+    if (!cuda_q8_f16_cache_release_all()) return 0;
     cuda_model_range_release_all();
-    cuda_q8_f16_cache_release_all();
+    g_ssd_streaming_mode = enabled ? 1 : 0;
     g_routed_moe_selected_override_n = 0;
     g_stream_selected_cache.loaded = 0;
     g_stream_batch_selected_cache.loaded = 0;
+    return 1;
 }
 
 extern "C" void ds4_gpu_set_glm_model(bool enabled) {

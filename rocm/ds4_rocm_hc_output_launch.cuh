@@ -255,6 +255,115 @@ extern "C" int ds4_gpu_hc_expand_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_te
                                                     n_hc, (uint32_t)comb_stride, 0);
     return cuda_ok(cudaGetLastError(), "hc_expand launch");
 }
+
+#if DS4_ROCM_RDNA2
+/* The production HC width is fixed at four.  Assigning one thread to an
+ * embedding coordinate lets gfx1030 reuse the block/add and residual loads
+ * across all four destinations while retaining the generic kernel's exact
+ * source-HC accumulation order.  Destination planes remain coalesced across
+ * a wave, and the kernel needs neither shared memory nor a barrier. */
+__global__ static void hc_expand_add4_rdna2_kernel(
+        float *out_hc,
+        const float *block_out,
+        const float *block_add,
+        const float *residual_hc,
+        const float *post,
+        const float *comb,
+        uint32_t n_embd,
+        uint32_t n_tokens) {
+    const uint32_t d = blockIdx.x * blockDim.x + threadIdx.x;
+    const uint32_t t = blockIdx.y;
+    if (d >= n_embd || t >= n_tokens) return;
+    const uint64_t td = (uint64_t)t * n_embd + d;
+    const uint64_t hc_base = (uint64_t)t * 4u * n_embd + d;
+    const float block_v = block_out[td] + block_add[td];
+    const float r0 = residual_hc[hc_base + 0u * (uint64_t)n_embd];
+    const float r1 = residual_hc[hc_base + 1u * (uint64_t)n_embd];
+    const float r2 = residual_hc[hc_base + 2u * (uint64_t)n_embd];
+    const float r3 = residual_hc[hc_base + 3u * (uint64_t)n_embd];
+    const float *post_row = post + (uint64_t)t * 4u;
+    const float *comb_row = comb + (uint64_t)t * 16u;
+
+#pragma unroll
+    for (uint32_t dst = 0u; dst < 4u; dst++) {
+        float acc = block_v * post_row[dst];
+        acc += comb_row[0u * 4u + dst] * r0;
+        acc += comb_row[1u * 4u + dst] * r1;
+        acc += comb_row[2u * 4u + dst] * r2;
+        acc += comb_row[3u * 4u + dst] * r3;
+        out_hc[hc_base + (uint64_t)dst * n_embd] = acc;
+    }
+}
+#endif
+
+extern "C" int ds4_gpu_hc_expand_add_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *block_out, const ds4_gpu_tensor *block_add, const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *post, const ds4_gpu_tensor *comb, uint32_t n_embd, uint32_t n_hc) {
+    uint64_t n_tokens64 = 0, flat_bytes = 0, hc_bytes = 0;
+    uint64_t post_bytes = 0, comb_bytes = 0, comb_stride = 0;
+    if (!out_hc || !block_out || !block_add || !residual_hc || !post || !comb ||
+        !cuda_hc_hc_token_count(out_hc, n_embd, n_hc, &n_tokens64) ||
+        !cuda_u64_mul3_checked(n_tokens64, n_embd, sizeof(float), &flat_bytes) ||
+        !cuda_u64_mul3_checked(n_tokens64, (uint64_t)n_hc * n_embd,
+                               sizeof(float), &hc_bytes) ||
+        !cuda_u64_mul3_checked(n_tokens64, n_hc, sizeof(float), &post_bytes) ||
+        !cuda_u64_mul_checked(n_hc, n_hc, &comb_stride) ||
+        comb_stride > UINT32_MAX ||
+        !cuda_u64_mul3_checked(n_tokens64, comb_stride, sizeof(float),
+                               &comb_bytes) ||
+        !cuda_tensor_has_bytes(out_hc, hc_bytes) ||
+        !cuda_tensor_has_bytes(block_out, flat_bytes) ||
+        !cuda_tensor_has_bytes(block_add, flat_bytes) ||
+        !cuda_tensor_has_bytes(residual_hc, hc_bytes) ||
+        !cuda_tensor_has_bytes(post, post_bytes) ||
+        !cuda_tensor_has_bytes(comb, comb_bytes)) {
+        return 0;
+    }
+    const int tier = rocm_tensor_tier(out_hc);
+    if (rocm_tensor_tier(block_out) != tier ||
+        rocm_tensor_tier(block_add) != tier ||
+        rocm_tensor_tier(residual_hc) != tier ||
+        rocm_tensor_tier(post) != tier ||
+        rocm_tensor_tier(comb) != tier) {
+        return 0;
+    }
+
+    int previous_tier = -1;
+    if (!rocm_enter_tensor_tier(tier, &previous_tier)) return 0;
+    const uint32_t n_tokens = (uint32_t)n_tokens64;
+#if DS4_ROCM_RDNA2
+    if (n_hc == 4u && n_tokens <= 65535u) {
+        const dim3 grid(
+                (unsigned)(((uint64_t)n_embd + 255u) / 256u),
+                n_tokens,
+                1u);
+        hc_expand_add4_rdna2_kernel<<<grid, 256>>>(
+                (float *)out_hc->ptr,
+                (const float *)block_out->ptr,
+                (const float *)block_add->ptr,
+                (const float *)residual_hc->ptr,
+                (const float *)post->ptr,
+                (const float *)comb->ptr,
+                n_embd,
+                n_tokens);
+        const int ok = cuda_ok(cudaGetLastError(),
+                               "hc_expand_add4_rdna2 launch");
+        rocm_leave_tensor_tier(previous_tier);
+        return ok;
+    }
+#endif
+    const uint64_t n_elem = (uint64_t)n_tokens * n_hc * n_embd;
+    hc_expand_kernel<<<(n_elem + 255u) / 256u, 256>>>(
+            (float *)out_hc->ptr,
+            (const float *)block_out->ptr,
+            (const float *)block_add->ptr,
+            (const float *)residual_hc->ptr,
+            (const float *)post->ptr,
+            (const float *)comb->ptr,
+            n_embd, n_hc, n_tokens,
+            n_hc, (uint32_t)comb_stride, 1);
+    const int ok = cuda_ok(cudaGetLastError(), "hc_expand_add launch");
+    rocm_leave_tensor_tier(previous_tier);
+    return ok;
+}
 extern "C" int ds4_gpu_hc_expand_split_tensor(ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *block_out, const ds4_gpu_tensor *residual_hc, const ds4_gpu_tensor *split, uint32_t n_embd, uint32_t n_hc) {
     uint64_t n_tokens64 = 0, flat_bytes = 0, hc_bytes = 0, split_bytes = 0, mix_hc64 = 0;
     if (!out_hc || !block_out || !residual_hc || !split ||

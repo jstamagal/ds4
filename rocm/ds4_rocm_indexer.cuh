@@ -125,6 +125,7 @@ __global__ static void indexer_score_one_direct_kernel(
     if (tid == 0) scores[c] = total;
 }
 
+#if DS4_ROCM_HAVE_WMMA
 __global__ static void indexer_scores_wmma128_kernel(
         float *scores,
         const float *q,
@@ -250,6 +251,7 @@ __global__ static void indexer_scores_wmma128_kernel(
     }
 #endif
 }
+#endif
 
 __global__ static void argmax_kernel(int32_t *out_idx, const float *logits, uint32_t n_vocab) {
     enum { THREADS = 1024 };
@@ -860,6 +862,7 @@ static int indexer_scores_launch(
                                                          scale, causal ? 1 : 0);
         return cuda_ok(cudaGetLastError(), "indexer score one direct launch");
     }
+#if DS4_ROCM_HAVE_WMMA
     if (!g_quality_mode && head_dim == 128u && n_head == 64u) {
         dim3 grid((n_comp + 127u) / 128u, (n_tokens + 15u) / 16u, 1);
         indexer_scores_wmma128_kernel<<<grid, 256>>>((float *)scores->ptr,
@@ -870,6 +873,7 @@ static int indexer_scores_launch(
                                                      head_dim, ratio, scale, causal ? 1 : 0);
         return cuda_ok(cudaGetLastError(), "indexer scores wmma128 launch");
     }
+#endif
     dim3 grid(n_comp, n_tokens, 1);
     indexer_scores_kernel<<<grid, 256>>>((float *)scores->ptr,
                                          (const float *)q->ptr,

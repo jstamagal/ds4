@@ -30506,10 +30506,11 @@ extern "C" void ds4_gpu_set_glm_model(bool enabled) {
     (void)enabled;
 }
 
-extern "C" void ds4_gpu_set_ssd_streaming(bool enabled) {
+extern "C" int ds4_gpu_set_ssd_streaming(bool enabled) {
     g_ssd_streaming_mode = enabled ? 1 : 0;
     cuda_stream_selected_cache_invalidate();
     if (!g_ssd_streaming_mode) cuda_stream_selected_cache_release();
+    return 1;
 }
 
 extern "C" void ds4_gpu_set_streaming_expert_cache_budget(uint32_t experts) {

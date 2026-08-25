@@ -1949,8 +1949,11 @@ static cli_config parse_options(int argc, char **argv) {
             c.gpu_vram_arg = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--gpu-devices")) {
             c.gpu_devices_arg = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--cuda-tensor-parallel")) {
-            c.engine.cuda_tensor_parallel = true;
+        } else if (!strcmp(arg, "--gpu-tensor-parallel") ||
+                   !strcmp(arg, "--cuda-tensor-parallel")) {
+            c.engine.gpu_tensor_parallel = true;
+        } else if (!strcmp(arg, "--cpu-moe-offload")) {
+            c.engine.cpu_moe_offload = true;
         } else if (!strcmp(arg, "--dump-tokens")) {
             c.gen.dump_tokens = true;
         } else if (!strcmp(arg, "--dump-logits")) {

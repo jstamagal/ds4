@@ -4,8 +4,25 @@
 #include <hipblas/hipblas.h>
 #include <hip/hip_fp16.h>
 #include <hipcub/hipcub.hpp>
+#ifndef DS4_ROCM_HAVE_WMMA
+#define DS4_ROCM_HAVE_WMMA 0
+#endif
+#ifndef DS4_ROCM_RDNA2
+#define DS4_ROCM_RDNA2 0
+#endif
+#ifndef DS4_ROCM_GFX1030
+#define DS4_ROCM_GFX1030 0
+#endif
+#ifndef DS4_ROCM_HAVE_HIPBLASLT
+#define DS4_ROCM_HAVE_HIPBLASLT 0
+#endif
+#ifndef DS4_ROCM_ARCH_NAME
+#define DS4_ROCM_ARCH_NAME "unknown"
+#endif
+#if DS4_ROCM_HAVE_WMMA
 #include <rocwmma/rocwmma-version.hpp>
 #include <rocwmma/rocwmma.hpp>
+#endif
 
 #define cudaError_t hipError_t
 #define cudaStream_t hipStream_t
@@ -111,9 +128,9 @@ static __device__ __forceinline__ int32_t __vsub4(int32_t a, int32_t b) {
 }
 
 // __dp4a: dot product of 4 signed int8s packed in an int32.
-// gfx11-class AMD GPUs expose this as a single v_dot4_i32_i8 instruction;
-// using the clang builtin avoids expanding every Q8/Q8_K dot into scalar byte
-// multiplies in the ROCm compatibility layer.
+// RDNA GPUs expose packed int8 dot products in the vector ALU.  Using the HIP
+// builtin lets clang select the target's native dot4 form instead of expanding
+// every Q8/Q8_K dot into scalar byte multiplies.
 static __device__ __forceinline__ int32_t __dp4a(int32_t a, int32_t b, int32_t c) {
 #if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
     union ds4_i8x4_bits { int32_t i; char4 v; } av, bv;

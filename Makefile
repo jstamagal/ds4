@@ -53,16 +53,31 @@ CORE_OBJS = ds4.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_cuda.o ds4_layer_pack
 CPU_CORE_OBJS = ds4_cpu.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o
 CUDA_LDLIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/targets/sbsa-linux/lib -L$(CUDA_HOME)/lib64 -lcudart -lcublas
 HIPCC ?= $(shell command -v hipcc 2>/dev/null || echo /opt/rocm/bin/hipcc)
-ROCM_ARCH ?= gfx1151
+ROCM_ARCH ?= gfx1030
+ROCM_RDNA2_ARCHS := gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036
+# This backend uses the gfx11 WMMA fragment ABI. gfx12 has a distinct WMMA
+# builtin/layout and must not be enabled until it has a dedicated kernel path.
+ROCM_WMMA_ARCHS := gfx1100 gfx1101 gfx1102 gfx1150 gfx1151
+ROCM_SUPPORTED_ARCHS := $(ROCM_RDNA2_ARCHS) $(ROCM_WMMA_ARCHS)
+ROCM_ARCH_BASE := $(strip $(ROCM_ARCH))
+ROCM_IS_RDNA2 := $(if $(filter $(ROCM_ARCH_BASE),$(ROCM_RDNA2_ARCHS)),1,0)
+ROCM_IS_GFX1030 := $(if $(filter gfx1030,$(ROCM_ARCH_BASE)),1,0)
+ROCM_HAVE_WMMA := $(if $(filter $(ROCM_ARCH_BASE),$(ROCM_WMMA_ARCHS)),1,0)
+ROCM_HAVE_HIPBLASLT := $(ROCM_HAVE_WMMA)
+ROCM_ARCH_DEFINES := -DDS4_ROCM_RDNA2=$(ROCM_IS_RDNA2) -DDS4_ROCM_GFX1030=$(ROCM_IS_GFX1030) -DDS4_ROCM_HAVE_WMMA=$(ROCM_HAVE_WMMA) -DDS4_ROCM_HAVE_HIPBLASLT=$(ROCM_HAVE_HIPBLASLT) -DDS4_ROCM_ARCH_NAME=\"$(ROCM_ARCH_BASE)\"
+ROCM_ARCH_TUNE_FLAGS := $(if $(filter $(ROCM_ARCH_BASE),$(ROCM_RDNA2_ARCHS)),-mno-wavefrontsize64,)
+ROCM_TARGET_FLAGS := $(ROCM_ARCH_DEFINES) $(ROCM_ARCH_TUNE_FLAGS) --offload-arch=$(ROCM_ARCH)
 ROCM_HOST_CFLAGS ?= -fPIC
-ROCM_CFLAGS ?= -O3 -ffast-math -g -fno-finite-math-only -pthread -D__HIP_PLATFORM_AMD__ -Wno-unused-command-line-argument --offload-arch=$(ROCM_ARCH)
-ROCM_LDLIBS ?= -lm -pthread -lhipblas -lhipblaslt
+ROCM_CFLAGS ?= -O3 -ffast-math -g -fno-finite-math-only -pthread -D__HIP_PLATFORM_AMD__ -Wno-unused-command-line-argument
+ROCM_COMPILE_FLAGS := $(ROCM_CFLAGS) $(ROCM_TARGET_FLAGS)
+ROCM_LDLIBS ?= -lm -pthread -lhipblas $(if $(filter 1,$(ROCM_HAVE_HIPBLASLT)),-lhipblaslt,)
+ROCM_CONFIG_STAMP := .rocm-config
 DS4_LINK ?= $(NVCC) $(NVCCFLAGS)
 DS4_LINK_LIBS ?= $(CUDA_LDLIBS)
 METAL_LDLIBS := $(LDLIBS)
 endif
 
-.PHONY: all help clean test test-rocm test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression strix-halo rocm
+.PHONY: all help clean test check-rocm-arch test-rocm test-rdna2 test-rocm-device-selection test-rocm-xdev test-rocm-tp-kernels test-rocm-cpu-moe-offload test-metal-session-batch test-mxfp4-cuda test-mxfp4-rocm test-cuda-session-batch test-cuda-mixed-batch dspark-acceptance dspark-verify-depth mtp-verify-depth cpu cuda cuda-spark cuda-generic cuda-regression rdna2 strix-halo rocm
 
 ifeq ($(UNAME_S),Darwin)
 .PHONY: metal-decode-schedule-bench metal-prefill-variant-bench check-mxfp4-half-lut
@@ -154,10 +169,15 @@ help:
 	@echo "  make cuda-spark          Build CUDA for DGX Spark / GB10"
 	@echo "  make cuda-generic        Build CUDA for a generic local CUDA GPU"
 	@echo "  make cuda CUDA_ARCH=sm_N Build CUDA with an explicit nvcc -arch value"
+	@echo "  make rdna2               Build ROCm for RDNA2 / gfx1030"
 	@echo "  make strix-halo          Build ROCm for Strix Halo / gfx1151"
-	@echo "  make rocm                Alias for make strix-halo"
+	@echo "  make rocm                Build ROCm for ROCM_ARCH (default: $(ROCM_ARCH))"
 	@echo "  make test-mxfp4-rocm     Build and run the synthetic ROCm MXFP4 MoE test"
+	@echo "  make test-rocm-device-selection  Verify explicit ROCm device selection"
+	@echo "  make test-rocm-xdev      Verify two-device ROCm transport and caches"
+	@echo "  make test-rocm-cpu-moe-offload  Verify dual-device RAM/SSD expert caching"
 	@echo "  make test-rocm           Core regression suite on ROCm-only hosts"
+	@echo "  make test-rdna2          Exact two-card gfx1030 suite (requires HIP_VISIBLE_DEVICES=0,1)"
 	@echo "  make cpu                 Build CPU-only ./ds4, ./ds4-server, ./ds4-bench, ./ds4-eval, and ./ds4-agent"
 	@echo "  make test                Build and run tests"
 	@echo "  make dspark-verify-depth Run DSpark speculative verification smoke if support GGUF is present"
@@ -178,34 +198,66 @@ cuda:
 	fi
 	$(MAKE) -B ds4 ds4-server ds4-bench ds4-eval ds4-agent CUDA_ARCH="$(CUDA_ARCH)"
 
-strix-halo:
+check-rocm-arch:
+	@if [ -n "$(findstring :,$(strip $(ROCM_ARCH)))" ]; then \
+		echo "error: ROCM_ARCH feature suffixes are not supported; use a bare target such as gfx1030" >&2; \
+		exit 2; \
+	fi
+	@if [ -z "$(filter $(strip $(ROCM_ARCH)),$(ROCM_SUPPORTED_ARCHS))" ]; then \
+		echo "error: unsupported ROCM_ARCH '$(ROCM_ARCH)'" >&2; \
+		echo "       supported wave32 targets: $(ROCM_SUPPORTED_ARCHS)" >&2; \
+		exit 2; \
+	fi
+
+rocm: check-rocm-arch
 	$(MAKE) -B ds4 ds4-server ds4-bench ds4-eval ds4-agent \
 		CORE_OBJS="ds4.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
-		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
+		DS4_LINK="$(HIPCC) $(ROCM_COMPILE_FLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
 
-rocm: strix-halo
+rdna2:
+	$(MAKE) rocm ROCM_ARCH=gfx1030
 
-# Core regression suite for ROCm-only hosts: the CUDA-specific binaries
-# (tests/test_sampling, the CUDA session/mixed-batch oracles) are not part
-# of this target; run them through `make test` / `make cuda-regression` on
-# CUDA hosts.  Everything else mirrors `make test`.
-test-rocm:
+strix-halo:
+	$(MAKE) rocm ROCM_ARCH=gfx1151
+
+# Model-independent regression suite for ROCm-only hosts.  The generic
+# ds4_test default opens the release model on one GPU, which is neither a
+# valid fit test for the 80+ GiB model nor a substitute for the two-card
+# model-backed acceptance commands documented in RDNA2.md.
+test-rocm: check-rocm-arch
 	$(MAKE) -B ds4_test ds4_agent_test ds4-eval q4k-dot-test mxfp4-dot-test \
 		tests/test_layer_pack tests/test_engine_mgpu_placement tests/test_gpu_args \
+		tests/test_sampling \
 		ds4 ds4-server ds4-bench ds4-agent \
 		CORE_OBJS="ds4.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_rocm.o ds4_rocm_compat.o ds4_rocm_unavailable.o ds4_layer_pack.o" \
 		CFLAGS="$(CFLAGS) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD" \
-		DS4_LINK="$(HIPCC) $(ROCM_CFLAGS)" \
+		DS4_LINK="$(HIPCC) $(ROCM_COMPILE_FLAGS)" \
 		DS4_LINK_LIBS="$(ROCM_LDLIBS)"
 	./ds4-eval --self-test-extractors
 	./ds4_agent_test
-	./ds4_test
+	./ds4_test --think-tool-recovery --server
 	./tests/test_layer_pack
 	./tests/test_engine_mgpu_placement
 	./tests/test_gpu_args
 	./tests/test_gpu_args_cli.sh
+	./tests/test_sampling
+
+test-rdna2:
+	@if [ "$${HIP_VISIBLE_DEVICES:-}" != "0,1" ]; then \
+		echo "error: test-rdna2 is the exact two-card release suite" >&2; \
+		echo "       run: HIP_VISIBLE_DEVICES=0,1 make test-rdna2 ROCM_ARCH=gfx1030" >&2; \
+		exit 2; \
+	fi
+	@echo "test-rdna2: requiring exactly HIP-visible gfx1030 devices 0 and 1"
+	$(MAKE) test-mxfp4-rocm ROCM_ARCH=gfx1030
+	DS4_TEST_ROCM_DEVICE=0 $(MAKE) test-rocm-device-selection ROCM_ARCH=gfx1030
+	DS4_TEST_ROCM_DEVICE=1 $(MAKE) test-rocm-device-selection ROCM_ARCH=gfx1030
+	DS4_TEST_REQUIRE_EXACT_TWO=1 $(MAKE) test-rocm-xdev ROCM_ARCH=gfx1030
+	DS4_TEST_REQUIRE_EXACT_TWO=1 $(MAKE) test-rocm-tp-kernels ROCM_ARCH=gfx1030
+	DS4_TEST_REQUIRE_EXACT_TWO=1 $(MAKE) test-rocm-cpu-moe-offload ROCM_ARCH=gfx1030
+	$(MAKE) test-rocm ROCM_ARCH=gfx1030
 
 ds4: ds4_cli.o ds4_help.o linenoise.o ds4_gpu_args.o $(CORE_OBJS)
 	$(DS4_LINK) -o $@ $^ $(DS4_LINK_LIBS)
@@ -245,13 +297,16 @@ test-mxfp4-cuda: tests/test_mxfp4_cuda
 	./tests/test_mxfp4_cuda
 endif
 
-ds4.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h
+ds4.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h \
+	ds4_layer_pack.h ds4_gpu.h ds4_gpu_mgpu.h \
+	ds4_streaming_hotlist.inc ds4_streaming_hotlist_glm52.inc
 	$(CC) $(CFLAGS) -c -o $@ ds4.c
 
 ds4_ssd.o: ds4_ssd.c ds4_ssd.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_ssd.c
 
-ds4_cli.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h linenoise.h
+ds4_cli.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h \
+	ds4_gpu_args.h ds4_help.h linenoise.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_cli.c
 
 ds4_distributed.o: ds4_distributed.c ds4_distributed.h ds4.h ds4_ssd.h
@@ -266,16 +321,18 @@ ds4_help.o: ds4_help.c ds4_help.h
 ds4_gpu_args.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_gpu_args.c
 
-ds4_server.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
+ds4_server.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu_args.h \
+	ds4_help.h ds4_kvstore.h rax.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_server.c
 
-ds4_bench.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
+ds4_bench.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu_args.h ds4_help.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_bench.c
 
 ds4_eval.o: ds4_eval.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_eval.c
 
-ds4_agent.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
+ds4_agent.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu_args.h \
+	ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_agent.c
 
 ds4_web.o: ds4_web.c ds4_web.h
@@ -284,10 +341,12 @@ ds4_web.o: ds4_web.c ds4_web.h
 ds4_kvstore.o: ds4_kvstore.c ds4_kvstore.h ds4.h ds4_ssd.h
 	$(CC) $(CFLAGS) -c -o $@ ds4_kvstore.c
 
-ds4_test.o: tests/ds4_test.c ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
+ds4_test.o: tests/ds4_test.c ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h \
+	ds4_gpu.h ds4_gpu_args.h ds4_help.h ds4_kvstore.h rax.h
 	$(CC) $(CFLAGS) -Wno-unused-function -c -o $@ tests/ds4_test.c
 
-ds4_agent_test.o: tests/ds4_agent_test.c ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
+ds4_agent_test.o: tests/ds4_agent_test.c ds4_agent.c ds4.h ds4_ssd.h \
+	ds4_distributed.h ds4_gpu_args.h ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
 	$(CC) $(CFLAGS) -Wno-unused-function -c -o $@ tests/ds4_agent_test.c
 
 tests/cuda_long_context_smoke.o: tests/cuda_long_context_smoke.c ds4_gpu.h
@@ -299,25 +358,30 @@ rax.o: rax.c rax.h rax_malloc.h
 linenoise.o: linenoise.c linenoise.h
 	$(CC) $(CFLAGS) -c -o $@ linenoise.c
 
-ds4_cpu.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu.h
+ds4_cpu.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h \
+	ds4_layer_pack.h ds4_gpu.h ds4_gpu_mgpu.h \
+	ds4_streaming_hotlist.inc ds4_streaming_hotlist_glm52.inc
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_NO_GPU -c -o $@ ds4.c
 
-ds4_cli_cpu.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h linenoise.h
+ds4_cli_cpu.o: ds4_cli.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h \
+	ds4_gpu_args.h ds4_help.h linenoise.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_cli.c
 
 ds4_gpu_args_cpu.o: ds4_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_gpu_args.c
 
-ds4_server_cpu.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h rax.h
+ds4_server_cpu.o: ds4_server.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu_args.h \
+	ds4_help.h ds4_kvstore.h rax.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_server.c
 
-ds4_bench_cpu.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
+ds4_bench_cpu.o: ds4_bench.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu_args.h ds4_help.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_bench.c
 
 ds4_eval_cpu.o: ds4_eval.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_eval.c
 
-ds4_agent_cpu.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
+ds4_agent_cpu.o: ds4_agent.c ds4.h ds4_ssd.h ds4_distributed.h ds4_gpu_args.h \
+	ds4_help.h ds4_kvstore.h ds4_web.h linenoise.h
 	$(CC) $(CFLAGS) -DDS4_NO_GPU -c -o $@ ds4_agent.c
 
 ds4_metal.o: ds4_metal.m ds4_gpu.h $(METAL_SRCS)
@@ -350,29 +414,111 @@ cuda/mmq/mmvq.o: cuda/mmq/mmvq.cu cuda/mmq/mmvq.cuh cuda/mmq/common.cuh cuda/mmq
 cuda/mmq/ds4_repack.o: cuda/mmq/ds4_repack.cu cuda/mmq/ds4_repack.h
 	$(NVCC) $(NVCCFLAGS) -std=c++17 -c -o $@ $<
 
-ds4_rocm.o: ds4_rocm.cu ds4_gpu.h ds4_iq2_tables_cuda.inc $(ROCM_SRCS)
-	$(HIPCC) $(ROCM_CFLAGS) -c -o $@ ds4_rocm.cu
+ifneq ($(UNAME_S),Darwin)
+.PHONY: FORCE_ROCM_CONFIG
+FORCE_ROCM_CONFIG:
+
+$(ROCM_CONFIG_STAMP): FORCE_ROCM_CONFIG | check-rocm-arch
+	@set -eu; \
+		exec 9<.; flock 9; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		printf '%s\n' \
+			'HIPCC=$(HIPCC)' \
+			'ROCM_ARCH=$(ROCM_ARCH)' \
+			'ROCM_IS_RDNA2=$(ROCM_IS_RDNA2)' \
+			'ROCM_IS_GFX1030=$(ROCM_IS_GFX1030)' \
+			'ROCM_HAVE_WMMA=$(ROCM_HAVE_WMMA)' \
+			'ROCM_HAVE_HIPBLASLT=$(ROCM_HAVE_HIPBLASLT)' \
+			'ROCM_COMPILE_FLAGS=$(ROCM_COMPILE_FLAGS)' \
+			'ROCM_LDLIBS=$(ROCM_LDLIBS)' > "$$tmp"; \
+		if [ -r '$@' ] && cmp -s "$$tmp" '$@'; then \
+			rm -f -- "$$tmp"; \
+		else \
+			mv -f -- "$$tmp" '$@'; \
+		fi; \
+		tmp=
+endif
+
+ds4_rocm.o: ds4_rocm.cu ds4_rocm.h ds4_gpu.h ds4_gpu_mgpu.h \
+	ds4_iq2_tables_cuda.inc $(ROCM_SRCS) $(ROCM_CONFIG_STAMP)
+	@set -eu; \
+		exec 9<.; flock 9; \
+		stale=0; \
+		if [ ! -r '$@' ]; then \
+			stale=1; \
+		else \
+			for dep in $^; do \
+				if [ "$$dep" -nt '$@' ]; then stale=1; break; fi; \
+			done; \
+		fi; \
+		if [ "$$stale" -eq 0 ]; then \
+			echo "$@ is already current after waiting for the ROCm build lock"; \
+			exit 0; \
+		fi; \
+		tmp=$$(mktemp '$@.tmp.XXXXXX'); \
+		trap '[ -z "$$tmp" ] || rm -f -- "$$tmp"' EXIT HUP INT TERM; \
+		echo "  HIPCC    $@ ($(ROCM_ARCH_BASE))"; \
+		$(HIPCC) $(ROCM_COMPILE_FLAGS) -c -o "$$tmp" ds4_rocm.cu; \
+		mv -f -- "$$tmp" '$@'; \
+		tmp=
 
 tests/test_mxfp4_rocm.o: tests/test_mxfp4_rocm.c ds4_gpu.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD -I. -c -o $@ $<
 
-tests/test_mxfp4_rocm: tests/test_mxfp4_rocm.o ds4_rocm.o
-	$(HIPCC) $(ROCM_CFLAGS) -o $@ $^ $(ROCM_LDLIBS)
+tests/test_mxfp4_rocm: tests/test_mxfp4_rocm.o ds4_rocm.o ds4_rocm_compat.o
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
 
 tests/bench_mxfp4_rocm.o: tests/bench_mxfp4_rocm.c ds4_gpu.h
 	$(CC) $(filter-out -ffast-math,$(CFLAGS)) $(ROCM_HOST_CFLAGS) -DDS4_ROCM_BUILD -I. -c -o $@ $<
 
-tests/bench_mxfp4_rocm: tests/bench_mxfp4_rocm.o ds4_rocm.o
-	$(HIPCC) $(ROCM_CFLAGS) -o $@ $^ $(ROCM_LDLIBS)
+tests/bench_mxfp4_rocm: tests/bench_mxfp4_rocm.o ds4_rocm.o ds4_rocm_compat.o
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
 
 test-mxfp4-rocm: tests/test_mxfp4_rocm
 	./tests/test_mxfp4_rocm
 
-ds4_rocm_compat.o: ds4_rocm_compat.cu ds4_gpu.h ds4_gpu_mgpu.h ds4_gpu_args.h
-	$(HIPCC) $(ROCM_CFLAGS) -c -o $@ ds4_rocm_compat.cu
+tests/test_rocm_device_selection.o: tests/test_rocm_device_selection.c ds4_gpu.h ds4_gpu_mgpu.h $(ROCM_CONFIG_STAMP)
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o $@ $<
 
-ds4_rocm_unavailable.o: ds4_rocm_unavailable.cu
-	$(HIPCC) $(ROCM_CFLAGS) -c -o $@ ds4_rocm_unavailable.cu
+tests/test_rocm_device_selection: tests/test_rocm_device_selection.o ds4_rocm.o ds4_rocm_compat.o
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+
+test-rocm-device-selection: tests/test_rocm_device_selection
+	./tests/test_rocm_device_selection $${DS4_TEST_ROCM_DEVICE:-0}
+
+tests/test_rocm_xdev.o: tests/test_rocm_xdev.c ds4_gpu.h ds4_gpu_mgpu.h ds4_gpu_args.h $(ROCM_CONFIG_STAMP)
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o $@ $<
+
+tests/test_rocm_xdev: tests/test_rocm_xdev.o ds4_rocm.o ds4_rocm_compat.o
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+
+test-rocm-xdev: tests/test_rocm_xdev
+	./tests/test_rocm_xdev
+
+tests/test_rocm_tp_kernels.o: tests/test_rocm_tp_kernels.c ds4_gpu.h ds4_gpu_mgpu.h $(ROCM_CONFIG_STAMP)
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o $@ $<
+
+tests/test_rocm_tp_kernels: tests/test_rocm_tp_kernels.o ds4_rocm.o ds4_rocm_compat.o
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+
+test-rocm-tp-kernels: tests/test_rocm_tp_kernels
+	./tests/test_rocm_tp_kernels
+
+tests/test_rocm_cpu_moe_offload.o: tests/test_rocm_cpu_moe_offload.c ds4_gpu.h ds4_gpu_mgpu.h $(ROCM_CONFIG_STAMP)
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -DDS4_ROCM_BUILD -x c -std=c99 -I. -c -o $@ $<
+
+tests/test_rocm_cpu_moe_offload: tests/test_rocm_cpu_moe_offload.o ds4_rocm.o ds4_rocm_compat.o
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -o $@ $^ $(ROCM_LDLIBS)
+
+test-rocm-cpu-moe-offload: tests/test_rocm_cpu_moe_offload
+	./tests/test_rocm_cpu_moe_offload
+
+ds4_rocm_compat.o: ds4_rocm_compat.cu ds4_rocm.h ds4_gpu.h ds4_gpu_mgpu.h ds4_gpu_args.h $(ROCM_CONFIG_STAMP)
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -c -o $@ ds4_rocm_compat.cu
+
+ds4_rocm_unavailable.o: ds4_rocm_unavailable.cu ds4_rocm.h $(ROCM_CONFIG_STAMP)
+	$(HIPCC) $(ROCM_COMPILE_FLAGS) -c -o $@ ds4_rocm_unavailable.cu
 
 tests/cuda_long_context_smoke: tests/cuda_long_context_smoke.o ds4_cuda.o $(MMQ_OBJS)
 	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
@@ -389,7 +535,9 @@ tests/test_gpu_args.o: tests/test_gpu_args.c ds4_gpu_args.h ds4_gpu_mgpu.h
 tests/test_gpu_args: tests/test_gpu_args.o ds4_gpu_args_cpu.o
 	$(CC) $(CFLAGS) -o $@ $^ $(LDLIBS)
 
-ds4_cpu_test_hooks.o: ds4.c ds4.h ds4_gpu.h ds4_gpu_mgpu.h ds4_layer_pack.h
+ds4_cpu_test_hooks.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h \
+	ds4_gpu.h ds4_gpu_mgpu.h ds4_layer_pack.h \
+	ds4_streaming_hotlist.inc ds4_streaming_hotlist_glm52.inc
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_NO_GPU -DDS4_TEST_HOOKS -c -o $@ ds4.c
 
 tests/test_engine_mgpu_placement.o: tests/test_engine_mgpu_placement.c ds4.h ds4_gpu_mgpu.h ds4_layer_pack.h
@@ -423,7 +571,9 @@ tests/test_gpu_lookup_cache_strict.o: tests/test_gpu_lookup_cache_strict.c ds4_g
 tests/test_gpu_lookup_cache_strict: tests/test_gpu_lookup_cache_strict.o ds4_cuda.o $(MMQ_OBJS)
 	$(NVCC) $(NVCCFLAGS) -o $@ $^ $(CUDA_LDLIBS)
 
-ds4_cuda_test_hooks.o: ds4.c ds4.h ds4_gpu.h ds4_gpu_mgpu.h ds4_layer_pack.h
+ds4_cuda_test_hooks.o: ds4.c ds4.h ds4_ssd.h ds4_distributed.h ds4_tp.h \
+	ds4_gpu.h ds4_gpu_mgpu.h ds4_layer_pack.h \
+	ds4_streaming_hotlist.inc ds4_streaming_hotlist_glm52.inc
 	$(CC) $(CFLAGS) -Wno-unused-function -DDS4_TEST_HOOKS -I$(CUDA_HOME)/include -c -o $@ ds4.c
 
 tests/test_engine_mgpu_refusal.o: tests/test_engine_mgpu_refusal.c ds4.h ds4_gpu_mgpu.h
@@ -523,4 +673,4 @@ mxfp4-dot-test: tests/test_mxfp4_dot.c
 	./tests/test_mxfp4_dot
 
 clean:
-	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o
+	rm -f ds4 ds4-server ds4-bench ds4-eval ds4-agent ds4_cpu ds4_native ds4_server_test ds4_test ds4_agent_test gguf-tools/quality-testing/score_official gguf-tools/quality-testing/score_official.o speed-bench/metal_decode_schedule_bench speed-bench/metal_prefill_variant_bench speed-bench/*.o tests/test_q4k_dot tests/test_mxfp4_dot tests/test_mxfp4_metal tests/test_mxfp4_rocm tests/bench_mxfp4_rocm tests/test_rocm_device_selection tests/test_rocm_xdev tests/test_rocm_tp_kernels tests/test_rocm_cpu_moe_offload tests/test_mxfp4_cuda tests/test_metal_session_batch tests/test_gpu_xdev tests/test_gpu_model_cache tests/test_gpu_lookup_cache_strict tests/test_engine_mgpu_refusal tests/test_engine_mgpu_runtime tests/test_engine_correctness tests/test_sampling tests/test_cuda_session_batch tests/test_cuda_mixed_batch tests/*.o *.o tests/cuda_long_context_smoke tests/cuda_long_context_smoke.o .rocm-config .rocm-config.tmp .rocm-config.tmp.* ds4_rocm.o.tmp.* *.hipv4-* *.hipfb-* *.host-*

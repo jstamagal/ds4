@@ -99,7 +99,7 @@ int ds4_gpu_parallel_ffn_start(
 int ds4_gpu_signal_selected_readback_ready(uint64_t *event_value);
 int ds4_gpu_commit_and_wait_selected_readback(uint64_t event_value, const char *label);
 int ds4_gpu_wait_selected_readback_ready(uint64_t event_value, const char *label);
-#ifdef DS4_ROCM_BUILD
+#if defined(DS4_ROCM_BUILD) || defined(__HIP_PLATFORM_AMD__)
 int ds4_gpu_tensor_read_after_selected_event(const ds4_gpu_tensor *tensor,
                                              uint64_t offset,
                                              void *data,
@@ -121,10 +121,18 @@ int ds4_gpu_set_model_map_range(const void *model_map, uint64_t model_size, uint
 int ds4_gpu_set_model_map_spans(const void *model_map, uint64_t model_size, const uint64_t *offsets, const uint64_t *sizes, uint32_t count, uint64_t max_tensor_bytes);
 int ds4_gpu_cache_model_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, const char *label);
 int ds4_gpu_cache_q8_f16_range(const void *model_map, uint64_t model_size, uint64_t offset, uint64_t bytes, uint64_t in_dim, uint64_t out_dim, const char *label);
+#ifdef DS4_ROCM_BUILD
+/* ROCm regression-test introspection for the per-tier expanded Q8 cache. */
+int ds4_gpu_rocm_q8_f16_cache_debug(int logical_tier,
+                                    uint64_t *cached_bytes,
+                                    int *physical_device,
+                                    void **device_ptr);
+uint64_t ds4_gpu_rocm_q8_f16_cache_limit_debug(int logical_tier);
+#endif
 int ds4_gpu_q8_cache_suppressed(void);
 void ds4_gpu_set_q8_cache_suppressed(int suppressed);
 #ifdef DS4_ROCM_BUILD
-void ds4_gpu_release_q8_f16_cache(void);
+int ds4_gpu_release_q8_f16_cache(void);
 #endif
 
 /* Model-file ranges assigned to CUDA devices by the multi-GPU placement
@@ -160,7 +168,54 @@ int ds4_gpu_preload_q4_expert_tables(const void *model_map, uint64_t model_size,
 int ds4_gpu_should_use_managed_kv_cache(uint64_t kv_cache_bytes, uint64_t context_bytes);
 void ds4_gpu_set_quality(bool quality);
 void ds4_gpu_set_glm_model(bool enabled);
-void ds4_gpu_set_ssd_streaming(bool enabled);
+int ds4_gpu_set_ssd_streaming(bool enabled);
+typedef enum ds4_gpu_moe_expert_source {
+    DS4_GPU_MOE_EXPERT_SOURCE_NONE = 0,
+    DS4_GPU_MOE_EXPERT_SOURCE_RAM  = 1,
+    DS4_GPU_MOE_EXPERT_SOURCE_SSD  = 2,
+} ds4_gpu_moe_expert_source;
+/* Select the routed-expert backing source and copy one dynamic-MoE budget per
+ * logical GPU tier.  The budget includes persistent expert slots plus the
+ * backend's compact/scratch reserve.  Zero derives it from free VRAM. */
+#if defined(DS4_ROCM_BUILD) || defined(__HIP_PLATFORM_AMD__)
+int ds4_gpu_set_moe_expert_source(
+        ds4_gpu_moe_expert_source source,
+        const uint64_t           *cache_bytes_per_tier,
+        uint32_t                  n_tiers);
+int ds4_gpu_set_moe_q8_f16_cache_limits(
+        const uint64_t *cache_bytes_per_tier,
+        uint32_t        n_tiers);
+#else
+static inline int ds4_gpu_set_moe_expert_source(
+        ds4_gpu_moe_expert_source source,
+        const uint64_t *cache_bytes_per_tier,
+        uint32_t n_tiers) {
+    (void)source;
+    (void)cache_bytes_per_tier;
+    (void)n_tiers;
+    return source == DS4_GPU_MOE_EXPERT_SOURCE_NONE;
+}
+static inline int ds4_gpu_set_moe_q8_f16_cache_limits(
+        const uint64_t *cache_bytes_per_tier,
+        uint32_t n_tiers) {
+    (void)cache_bytes_per_tier;
+    return n_tiers == 0;
+}
+#endif
+/* CPU MoE offload keeps the routed tensors in host RAM and uses GPU compute.
+ * cache_bytes_per_tier is the total dynamic-MoE budget (expert cache plus
+ * compact/scratch reserve); zero sizes it from free VRAM.  This legacy entry
+ * point selects RAM uniformly across all configured tiers. */
+#if defined(DS4_ROCM_BUILD) || defined(__HIP_PLATFORM_AMD__)
+void ds4_gpu_set_cpu_moe_offload(bool enabled,
+                                 uint64_t cache_bytes_per_tier);
+#else
+static inline void ds4_gpu_set_cpu_moe_offload(
+        bool enabled, uint64_t cache_bytes_per_tier) {
+    (void)enabled;
+    (void)cache_bytes_per_tier;
+}
+#endif
 void ds4_gpu_set_glm_streaming_prefill_full_layer(bool enabled);
 #ifdef __APPLE__
 int ds4_gpu_device_is_pre_m5_apple_silicon(void);
@@ -204,6 +259,84 @@ typedef struct ds4_gpu_stream_expert_table {
     uint64_t    gate_expert_bytes;
     uint64_t    down_expert_bytes;
 } ds4_gpu_stream_expert_table;
+/* Stage the routed experts selected by `selected` from the configured source
+ * before an owned TP/EP MoE dispatch.  resident_base/count on the later owned
+ * dispatch remain a compatibility partition only; the backend may remap the
+ * selected IDs into compact per-tier slots. */
+#if defined(DS4_ROCM_BUILD) || defined(__HIP_PLATFORM_AMD__)
+int ds4_gpu_moe_expert_source_register_table(
+        const ds4_gpu_stream_expert_table *table);
+int ds4_gpu_moe_expert_source_finalize(void);
+int ds4_gpu_cpu_moe_offload_prepare_selected(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_tokens,
+        uint32_t                           n_selected,
+        int                                home_tier,
+        int                                partner_tier);
+/* As above, but the selected IDs become readable at selected_event.  ROCm
+ * uses a nonblocking readback stream so work queued on the home stream after
+ * that event can overlap host expert lookup/staging. */
+int ds4_gpu_cpu_moe_offload_prepare_selected_after_event(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_tokens,
+        uint32_t                           n_selected,
+        int                                home_tier,
+        int                                partner_tier,
+        uint64_t                           selected_event);
+/* Register every routed layer at startup, then finalize once.  RAM mode
+ * builds an anonymous arena (locked unless explicitly overridden); SSD mode
+ * validates the model fd/map and leaves misses to per-tier pinned staging. */
+int ds4_gpu_cpu_moe_offload_register_table(
+        const ds4_gpu_stream_expert_table *table);
+int ds4_gpu_cpu_moe_offload_finalize(void);
+#else
+static inline int ds4_gpu_moe_expert_source_register_table(
+        const ds4_gpu_stream_expert_table *table) {
+    (void)table;
+    return 0;
+}
+static inline int ds4_gpu_moe_expert_source_finalize(void) { return 0; }
+static inline int ds4_gpu_cpu_moe_offload_prepare_selected(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_tokens,
+        uint32_t                           n_selected,
+        int                                home_tier,
+        int                                partner_tier) {
+    (void)table;
+    (void)selected;
+    (void)n_tokens;
+    (void)n_selected;
+    (void)home_tier;
+    (void)partner_tier;
+    return 0;
+}
+static inline int ds4_gpu_cpu_moe_offload_prepare_selected_after_event(
+        const ds4_gpu_stream_expert_table *table,
+        const ds4_gpu_tensor              *selected,
+        uint32_t                           n_tokens,
+        uint32_t                           n_selected,
+        int                                home_tier,
+        int                                partner_tier,
+        uint64_t                           selected_event) {
+    (void)table;
+    (void)selected;
+    (void)n_tokens;
+    (void)n_selected;
+    (void)home_tier;
+    (void)partner_tier;
+    (void)selected_event;
+    return 0;
+}
+static inline int ds4_gpu_cpu_moe_offload_register_table(
+        const ds4_gpu_stream_expert_table *table) {
+    (void)table;
+    return 0;
+}
+static inline int ds4_gpu_cpu_moe_offload_finalize(void) { return 0; }
+#endif
 /* Reset only the prompt-local eviction heuristic.  The resident SSD expert
  * cache itself is intentionally kept warm across sessions. */
 void ds4_gpu_stream_expert_cache_reset_route_hotness(void);

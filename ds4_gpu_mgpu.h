@@ -30,6 +30,20 @@ extern "C" {
 
 #define DS4_MAX_GPUS 16
 
+/* Total per-tier dynamic-MoE budgets include this backend workspace before
+ * the remainder is converted to persistent expert slots.  Keep the engine's
+ * exact-count translation and the backend allocator on the same contract. */
+#define DS4_GPU_MOE_TRANSIENT_RESERVE_BYTES \
+    (2ull * 1024ull * 1024ull * 1024ull)
+
+/* RDNA2 benefits materially from retaining a bounded Q8->F16 acceleration
+ * cache for non-routed projections.  Dynamic MoE placement subtracts this
+ * allowance before advertising the expert-cache budget, and the backend caps
+ * its optional Q8 cache to the same value so the two caches cannot promise
+ * the same free VRAM. */
+#define DS4_GPU_MOE_Q8_F16_CACHE_RESERVE_BYTES \
+    (4ull * 1024ull * 1024ull * 1024ull)
+
 /* Complete definition of the previously-opaque ds4_gpu_tensor, plus a
  * typedef so the new API prototypes below can use the bare name
  * `ds4_gpu_tensor *` in both C and C++ without forcing callers to
@@ -90,6 +104,10 @@ typedef struct {
     int    cublas_ready;
     void  *scratch;
     size_t scratch_bytes;
+    /* A replacement allocation whose rollback free failed.  It is never
+     * published for execution and is drained by checked backend cleanup. */
+    void  *scratch_pending;
+    size_t scratch_pending_bytes;
     size_t budget_bytes;
     size_t used_bytes;
     void  *boundary_event;     /* cudaEvent_t under CUDA */
@@ -229,6 +247,16 @@ int ds4_gpu_lookup_cache_strict(uint64_t source_offset,
                                  uint64_t bytes,
                                  int      expected_device,
                                  void   **out_device_ptr);
+
+/* Model-aware strict lookup used by multi-tier kernel resolvers.  Support
+ * model ranges are installed in the shared cache key space with a disjoint
+ * offset bias; callers must pass their original mmap and raw tensor offset
+ * here rather than attempting to reproduce that normalization themselves. */
+int ds4_gpu_lookup_model_cache_strict(const void *model_map,
+                                       uint64_t source_offset,
+                                       uint64_t bytes,
+                                       int      expected_device,
+                                       void   **out_device_ptr);
 
 #ifdef __cplusplus
 } /* extern "C" */

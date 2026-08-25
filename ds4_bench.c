@@ -56,7 +56,8 @@ typedef struct {
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
-    bool cuda_tensor_parallel;
+    bool gpu_tensor_parallel;
+    bool cpu_moe_offload;
     bool show_output;
 } bench_config;
 
@@ -277,8 +278,11 @@ static bench_config parse_options(int argc, char **argv) {
             c.gpu_vram_arg = need_arg(&i, argc, argv, arg);
         } else if (!strcmp(arg, "--gpu-devices")) {
             c.gpu_devices_arg = need_arg(&i, argc, argv, arg);
-        } else if (!strcmp(arg, "--cuda-tensor-parallel")) {
-            c.cuda_tensor_parallel = true;
+        } else if (!strcmp(arg, "--gpu-tensor-parallel") ||
+                   !strcmp(arg, "--cuda-tensor-parallel")) {
+            c.gpu_tensor_parallel = true;
+        } else if (!strcmp(arg, "--cpu-moe-offload")) {
+            c.cpu_moe_offload = true;
         } else if (!strcmp(arg, "--cpu")) {
             c.backend = DS4_BACKEND_CPU;
         } else if (!strcmp(arg, "--quality")) {
@@ -588,8 +592,10 @@ int main(int argc, char **argv) {
         .power_percent = cfg.power_percent,
         .warm_weights = cfg.warm_weights,
         .quality = cfg.quality,
-        .cuda_tensor_parallel = cfg.cuda_tensor_parallel,
+        .gpu_tensor_parallel = cfg.gpu_tensor_parallel,
+        .cpu_moe_offload = cfg.cpu_moe_offload,
         .ssd_streaming = cfg.ssd_streaming,
+        .placement_ctx_hint = placement_ctx_hint,
         .ssd_streaming_cold = cfg.ssd_streaming_cold,
         .ssd_streaming_full_layers_set = cfg.ssd_streaming_full_layers_set,
         .expert_profile_path = cfg.expert_profile_path,

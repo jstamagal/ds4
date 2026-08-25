@@ -152,7 +152,13 @@ typedef struct {
     bool dspark_strict;
     bool dspark_exact_sampling;
     bool dspark_confidence_threshold_set;
+    /* In-process paired GPU tensor/expert parallelism.  The CUDA spelling is
+     * retained as a source-compatible alias for existing embedders. */
+    bool gpu_tensor_parallel;
     bool cuda_tensor_parallel;
+    /* Keep routed MoE weights in CPU RAM and stage only the selected experts
+     * into a per-GPU cache.  This is independent of SSD streaming. */
+    bool cpu_moe_offload;
     bool ssd_streaming;
     bool ssd_streaming_cold;
     bool ssd_streaming_full_layers_set;
@@ -199,19 +205,13 @@ typedef struct {
 
 int ds4_engine_open(ds4_engine **out, const ds4_engine_options *opt);
 
-/* Multi-GPU pipeline-parallel entry point (wave 2).
+/* Multi-GPU entry point.
  *
- * Accepts an optional ds4_gpu_config (defined in ds4_gpu_mgpu.h) that
- * lets callers describe a multi-GPU placement target. Passing NULL is
- * back-compatible with ds4_engine_open and produces identical engine
- * state — bit-equivalent execution at runtime.
- *
- * When a non-NULL config is supplied AND the computed placement spans
- * more than one tier (either multiple GPUs or any CPU-spill), this
- * wave-2 implementation prints the layout and refuses to open: full
- * multi-tier execution wiring lands in a follow-up task
- * (mgpu-graph-session-execution). Callers receive a non-zero return
- * and a documented stderr notice. */
+ * Accepts an optional ds4_gpu_config (defined in ds4_gpu_mgpu.h) that lets
+ * callers describe multi-GPU placement and VRAM budgets. Passing NULL keeps
+ * ds4_engine_open behavior. Whole model entries may not execute on CPU;
+ * --cpu-moe-offload is instead a routed-weight residency mode whose selected
+ * experts are staged to GPUs for computation. */
 /* ds4_gpu_config is declared in ds4_gpu_mgpu.h, which callers should
  * include separately. We forward-declare it here so this header can be
  * used as-is (callers passing NULL don't need the struct definition). */

@@ -1,6 +1,8 @@
 #ifdef __HIP_PLATFORM_AMD__
 #include "ds4_rocm.h"
+#if DS4_ROCM_HAVE_HIPBLASLT
 #include <hipblaslt/hipblaslt.h>
+#endif
 
 #define FULL_WARP_MASK 0xFFFFFFFFFFFFFFFFULL
 #define MASK_T uint64_t
@@ -32,6 +34,9 @@
 #include <stdlib.h>
 #include <string.h>
 #include <sys/stat.h>
+#include <sys/mman.h>
+#include <sys/resource.h>
+#include <sys/sysinfo.h>
 #include <time.h>
 #include <unistd.h>
 #include <algorithm>
@@ -39,6 +44,7 @@
 #include <vector>
 
 #include "ds4_gpu.h"
+#include "ds4_gpu_mgpu.h"
 
 #ifndef M_PI
 #define M_PI 3.14159265358979323846
@@ -56,11 +62,9 @@ enum {
     DS4_ROCM_ATTENTION_RAW_SCORE_CAP = 256u
 };
 
-struct ds4_gpu_tensor {
-    void *ptr;
-    uint64_t bytes;
-    int owner;
-};
+ds4_gpu_ctx g_gpu[DS4_MAX_GPUS] = {};
+int g_n_gpus = 0;
+int g_gpu_peer_ok[DS4_MAX_GPUS][DS4_MAX_GPUS] = {{1}};
 
 typedef struct {
     uint8_t scales[CUDA_QK_K / 16];
@@ -197,11 +201,26 @@ extern "C" int ds4_gpu_matmul_q8_0_kslice_tensor(
         uint64_t weight_offset, uint64_t full_in_dim, uint64_t k_off,
         uint64_t k_cnt, uint64_t out_dim, const ds4_gpu_tensor *x,
         uint64_t x_elem_off) {
-    (void)out; (void)model_map; (void)model_size; (void)weight_offset;
-    (void)full_in_dim; (void)k_off; (void)k_cnt; (void)out_dim; (void)x;
-    (void)x_elem_off;
-    fprintf(stderr, DS4_GPU_LOG_PREFIX "tensor parallelism is Metal-only\n");
-    return 0;
+    if (!x || !x->ptr || x_elem_off > x->bytes / sizeof(float) ||
+        k_cnt > x->bytes / sizeof(float) - x_elem_off ||
+        x_elem_off > UINT64_MAX / sizeof(float)) {
+        return 0;
+    }
+    ds4_gpu_tensor x_slice = *x;
+    x_slice.ptr = (char *)x->ptr + x_elem_off * sizeof(float);
+    x_slice.bytes = k_cnt * sizeof(float);
+    x_slice.owner = 0;
+    return ds4_gpu_matmul_q8_0_kslice_rows_tensor(
+        out,
+        model_map,
+        model_size,
+        weight_offset,
+        full_in_dim,
+        out_dim,
+        k_off,
+        k_cnt,
+        &x_slice,
+        1u);
 }
 
 extern "C" int ds4_gpu_attention_output_q8_tp_tensor(
@@ -210,21 +229,52 @@ extern "C" int ds4_gpu_attention_output_q8_tp_tensor(
         uint64_t group_dim, uint64_t rank, uint32_t n_groups_total,
         uint32_t group0, uint32_t group_cnt, uint64_t out_dim,
         const ds4_gpu_tensor *heads) {
-    (void)out; (void)low; (void)model_map; (void)model_size;
-    (void)out_a_offset; (void)out_b_offset; (void)group_dim; (void)rank;
-    (void)n_groups_total; (void)group0; (void)group_cnt; (void)out_dim;
-    (void)heads;
-    fprintf(stderr, DS4_GPU_LOG_PREFIX "tensor parallelism is Metal-only\n");
-    return 0;
-}
+    if (!out || !low || !heads || !model_map || group_dim == 0u ||
+        rank == 0u || n_groups_total == 0u || group_cnt == 0u ||
+        out_dim == 0u || group0 > n_groups_total ||
+        group_cnt > n_groups_total - group0 ||
+        rocm_tensor_tier(out) != rocm_tensor_tier(low) ||
+        rocm_tensor_tier(out) != rocm_tensor_tier(heads)) {
+        return 0;
+    }
 
-extern "C" int ds4_gpu_hc_expand_add_tensor(
-        ds4_gpu_tensor *out_hc, const ds4_gpu_tensor *block_out,
-        const ds4_gpu_tensor *block_add, const ds4_gpu_tensor *residual_hc,
-        const ds4_gpu_tensor *post, const ds4_gpu_tensor *comb,
-        uint32_t n_embd, uint32_t n_hc) {
-    (void)out_hc; (void)block_out; (void)block_add; (void)residual_hc;
-    (void)post; (void)comb; (void)n_embd; (void)n_hc;
-    fprintf(stderr, DS4_GPU_LOG_PREFIX "tensor parallelism is Metal-only\n");
-    return 0;
+    uint64_t low_dim_total = 0u, k_off = 0u, k_cnt = 0u;
+    uint64_t heads_elems = 0u;
+    if (!cuda_u64_mul_checked(n_groups_total, rank, &low_dim_total) ||
+        !cuda_u64_mul_checked(group0, rank, &k_off) ||
+        !cuda_u64_mul_checked(group_cnt, rank, &k_cnt) ||
+        (k_off & 31u) != 0u || (k_cnt & 31u) != 0u ||
+        !cuda_u64_mul_checked((uint64_t)group0 + group_cnt,
+                              group_dim, &heads_elems) ||
+        !cuda_tensor_has_f32(heads, heads_elems) ||
+        !cuda_tensor_has_f32(low, k_cnt) ||
+        !cuda_tensor_has_f32(out, out_dim)) {
+        return 0;
+    }
+
+    const int ok =
+        ds4_gpu_attention_output_low_q8_rows_exact_tensor(
+            low,
+            model_map,
+            model_size,
+            out_a_offset,
+            group_dim,
+            rank,
+            n_groups_total,
+            group0,
+            group_cnt,
+            heads,
+            1u) &&
+        ds4_gpu_matmul_q8_0_kslice_rows_tensor(
+            out,
+            model_map,
+            model_size,
+            out_b_offset,
+            low_dim_total,
+            out_dim,
+            k_off,
+            k_cnt,
+            low,
+            1u);
+    return ok;
 }

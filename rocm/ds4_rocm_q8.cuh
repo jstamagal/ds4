@@ -3,7 +3,7 @@
 // Included from ds4_cuda.cu in the same translation unit so kernel helpers stay
 // private/static while we gradually split the custom ROCm backend into modules.
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
 #include <rocwmma/rocwmma.hpp>
 #endif
 
@@ -669,7 +669,7 @@ __global__ static void matmul_q8_0_f32_batch_sharedx_warp_rows_w32_toktile_kerne
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
 typedef _Float16 __attribute__((ext_vector_type(16))) ds4_q8_half16_t;
 typedef float    __attribute__((ext_vector_type(8)))  ds4_q8_float8_t;
 
@@ -1653,7 +1653,7 @@ __global__ static void grouped_q8_0_a_f32_batch_sharedx_chunked_strided_w32_kern
     }
 }
 
-#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+#if DS4_ROCM_HAVE_WMMA
 template <int TILES_N=8, int BM=16, int BN=16, int BK=16>
 __global__ static void grouped_q8_0_a_f32_batch_wmma_onthefly_kernel(
         float *low,

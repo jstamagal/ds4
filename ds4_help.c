@@ -150,13 +150,25 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
 #ifdef DS4_ROCM_BUILD
     opt(fp, c, "--metal | --rocm | --cpu", "Select the backend explicitly.");
     opt(fp, c, "--backend NAME", "Backend name: metal, rocm, or cpu.");
+    if (tool != DS4_HELP_EVAL) {
+        opt(fp, c, "--gpu-vram N[,N,...]|auto", "GPU VRAM budgets per device, in GiB, or auto-detect free VRAM.");
+        opt(fp, c, "--gpu-devices N[,N,...]", "GPU device indices in placement and tensor-parallel pairing order.");
+        opt(fp, c, "--gpu-tensor-parallel", "Enable paired DeepSeek tensor/expert parallelism across an even GPU placement. ROCm requires exactly one explicit dynamic expert source.");
+        opt(fp, c, "--cpu-moe-offload", "ROCm TP dynamic expert source: locked CPU RAM. Mutually exclusive with --ssd-streaming.");
+        if (full) {
+            opt(fp, c, "--cuda-tensor-parallel", "Compatibility alias for --gpu-tensor-parallel.");
+        }
+    }
 #else
     opt(fp, c, "--metal | --cuda | --cpu", "Select the backend explicitly.");
     opt(fp, c, "--backend NAME", "Backend name: metal, cuda, or cpu.");
-    opt(fp, c, "--gpu-vram N[,N,...]|auto", "CUDA VRAM budgets per device, in GiB, or auto-detect free VRAM.");
-    opt(fp, c, "--gpu-devices N[,N,...]", "CUDA device indices used by multi-GPU placement.");
     if (tool != DS4_HELP_EVAL) {
-        opt(fp, c, "--cuda-tensor-parallel", "Enable the paired DeepSeek tensor/expert path on an even multi-GPU CUDA placement.");
+        opt(fp, c, "--gpu-vram N[,N,...]|auto", "GPU VRAM budgets per device, in GiB, or auto-detect free VRAM.");
+        opt(fp, c, "--gpu-devices N[,N,...]", "GPU device indices in placement and tensor-parallel pairing order.");
+        opt(fp, c, "--gpu-tensor-parallel", "Enable paired DeepSeek tensor/expert parallelism across an even GPU placement.");
+        if (full) {
+            opt(fp, c, "--cuda-tensor-parallel", "Compatibility alias for --gpu-tensor-parallel.");
+        }
     }
 #endif
     if (tool != DS4_HELP_BENCH) {
@@ -167,13 +179,13 @@ static void print_model_runtime(FILE *fp, const help_colors *c,
     }
     opt(fp, c, "-t, --threads N", "CPU helper threads for host-side/reference work.");
     opt(fp, c, "--power N", "GPU duty-cycle target, 1..100. Default: 100");
-    opt(fp, c, "--ssd-streaming", "Metal/CUDA/ROCm: opt in to SSD-backed model streaming instead of full residency.");
+    opt(fp, c, "--ssd-streaming", "SSD-backed dynamic expert cache misses. For ROCm TP, this is the required file-backed source alternative to --cpu-moe-offload; the flags are mutually exclusive.");
     opt(fp, c, "--ssd-streaming-cold", "SSD streaming: skip default popularity-based expert-cache preload.");
-    opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming: N is an exact dynamic expert count; NGB is a routed memory budget that also reserves two full prefill layers. Auto: 80% working set minus non-routed weights; GLM Metal caps lower.");
+    opt(fp, c, "--ssd-streaming-cache-experts N|NGB", "SSD streaming cache size. On local ROCm TP, N requests exactly N persistent slots per GPU tier (the backend transient reserve is additional; startup fails rather than shrinking N), while NGB caps each tier's total expert cache/workspace after graph, KV, and allocator safety reserves. Other backends retain their routed-prefill budget accounting.");
     opt(fp, c, "--ssd-streaming-full-layers N", "GLM Metal streaming: keep the first N routed layers fully resident. Default: auto from NGB expert budget; use 0 to disable.");
     opt(fp, c, "--ssd-streaming-preload-experts N", "SSD streaming: upfront popularity preload count. DeepSeek auto-seeds by default; GLM demand-fills unless N is explicit.");
     opt(fp, c, "--simulate-used-memory NGB", "Diagnostic: lock N GiB before model load to simulate a smaller-memory machine.");
-    opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Default: CUDA TP 2048; PRO long prompts 8192; others 4096.");
+    opt(fp, c, "--prefill-chunk N", "Graph prefill chunk size. Default: local GPU TP 2048; PRO long prompts 8192; others 4096.");
     if (full) {
         if (tool != DS4_HELP_BENCH) {
             opt(fp, c, "--mtp FILE", "Optional MTP support GGUF used for draft-token probes.");

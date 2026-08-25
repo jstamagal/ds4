@@ -1374,6 +1374,170 @@ extern "C" int ds4_gpu_attention_output_q8_batch_tensor(
                                            n_tokens,
                                            "attn_output_b");
 }
+
+/* Pack a contiguous subset of groups from the full [token, group, dim]
+ * heads tensor.  Keeping the packed rows contiguous lets the existing
+ * grouped projection kernel use the same wave32/dot4 path for both decode
+ * and a multi-session batch without copying the FP32 heads first. */
+__global__ static void rocm_quantize_q8_0_group_slice_rows_kernel(
+        int8_t *xq,
+        float *xscale,
+        const float *x,
+        uint64_t group_dim,
+        uint64_t blocks,
+        uint32_t n_groups_total,
+        uint32_t group0,
+        uint32_t group_cnt) {
+    const uint64_t block = (uint64_t)blockIdx.x;
+    const uint64_t packed_row = (uint64_t)blockIdx.y;
+    if (block >= blocks) return;
+    const uint64_t token = packed_row / group_cnt;
+    const uint64_t packed_group = packed_row - token * group_cnt;
+    const uint64_t group = (uint64_t)group0 + packed_group;
+    const uint64_t i0 = block * 32u;
+    const uint64_t count =
+        group_dim - i0 < 32u ? group_dim - i0 : 32u;
+    const float *src =
+        x + (token * n_groups_total + group) * group_dim + i0;
+
+    float amax = threadIdx.x < count ? fabsf(src[threadIdx.x]) : 0.0f;
+    amax = warp_max_f32(amax);
+#if defined(__HIP_PLATFORM_AMD__) || defined(__HIPCC__)
+    const float d = __shfl(amax, 0, 32) / 127.0f;
+#else
+    const float d = __shfl_sync(FULL_WARP_MASK, amax, 0, 32) / 127.0f;
+#endif
+    const float inv = d != 0.0f ? 1.0f / d : 0.0f;
+    if (threadIdx.x == 0u) {
+        xscale[packed_row * blocks + block] = d;
+    }
+    int8_t *dst = xq + (packed_row * blocks + block) * 32u;
+    if (threadIdx.x < count) {
+        int q = (int)lrintf(src[threadIdx.x] * inv);
+        q = q > 127 ? 127 : (q < -128 ? -128 : q);
+        dst[threadIdx.x] = (int8_t)q;
+    } else {
+        dst[threadIdx.x] = 0;
+    }
+}
+
+extern "C" int ds4_gpu_attention_output_low_q8_rows_exact_tensor(
+        ds4_gpu_tensor *low,
+        const void *model_map,
+        uint64_t model_size,
+        uint64_t out_a_offset,
+        uint64_t group_dim,
+        uint64_t rank,
+        uint32_t n_groups_total,
+        uint32_t group0,
+        uint32_t group_cnt,
+        const ds4_gpu_tensor *heads,
+        uint32_t n_rows) {
+    if (!low || !heads || !model_map || group_dim == 0u || rank == 0u ||
+        n_groups_total == 0u || group_cnt == 0u || n_rows == 0u ||
+        group0 > n_groups_total ||
+        group_cnt > n_groups_total - group0 ||
+        rocm_tensor_tier(low) != rocm_tensor_tier(heads)) {
+        return 0;
+    }
+
+    const uint64_t blocks =
+        group_dim / 32u + (group_dim % 32u != 0u);
+    uint64_t row_bytes = 0u, low_dim = 0u, a_row0 = 0u;
+    uint64_t a_offset = 0u, a_bytes = 0u;
+    uint64_t head_elems = 0u, low_elems = 0u, packed_rows = 0u;
+    if (blocks > UINT32_MAX ||
+        !cuda_u64_mul_checked(blocks, 34u, &row_bytes) ||
+        !cuda_u64_mul_checked(group_cnt, rank, &low_dim) ||
+        low_dim > UINT32_MAX ||
+        !cuda_u64_mul_checked(group0, rank, &a_row0) ||
+        !cuda_u64_mul_checked(a_row0, row_bytes, &a_row0) ||
+        !cuda_u64_add_checked(out_a_offset, a_row0, &a_offset) ||
+        !cuda_u64_mul_checked(low_dim, row_bytes, &a_bytes) ||
+        a_offset > model_size || a_bytes > model_size - a_offset ||
+        !cuda_u64_mul_checked(n_rows, n_groups_total, &head_elems) ||
+        !cuda_u64_mul_checked(head_elems, group_dim, &head_elems) ||
+        !cuda_u64_mul_checked(n_rows, low_dim, &low_elems) ||
+        !cuda_u64_mul_checked(n_rows, group_cnt, &packed_rows) ||
+        packed_rows > 65535u ||
+        !cuda_tensor_has_f32(heads, head_elems) ||
+        !cuda_tensor_has_f32(low, low_elems)) {
+        return 0;
+    }
+
+    int previous_tier = -1;
+    const int tier = rocm_tensor_tier(low);
+    if (!rocm_enter_tensor_tier(tier, &previous_tier)) return 0;
+    const unsigned char *out_a =
+        (const unsigned char *)cuda_model_range_ptr(
+            model_map, a_offset, a_bytes, "attn_out_a_rows");
+    if (!out_a) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+
+    uint64_t quant_blocks = 0u, xq_bytes = 0u, scale_bytes = 0u;
+    uint64_t scale_offset = 0u, tmp_bytes = 0u;
+    if (!cuda_u64_mul_checked(packed_rows, blocks, &quant_blocks) ||
+        !cuda_u64_mul_checked(quant_blocks, 32u, &xq_bytes) ||
+        xq_bytes > UINT64_MAX - 15u ||
+        !cuda_u64_mul_checked(quant_blocks, sizeof(float), &scale_bytes)) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    scale_offset = (xq_bytes + 15u) & ~15ull;
+    if (!cuda_u64_add_checked(scale_offset, scale_bytes, &tmp_bytes)) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    void *tmp = cuda_tmp_alloc(tmp_bytes,
+                               "attention output group slice prequant");
+    if (!tmp) {
+        rocm_leave_tensor_tier(previous_tier);
+        return 0;
+    }
+    int8_t *xq = (int8_t *)tmp;
+    float *xscale = (float *)((char *)tmp + scale_offset);
+    const dim3 qgrid((unsigned)blocks, (unsigned)packed_rows, 1u);
+    rocm_quantize_q8_0_group_slice_rows_kernel<<<qgrid, 32u>>>(
+        xq,
+        xscale,
+        (const float *)heads->ptr,
+        group_dim,
+        blocks,
+        n_groups_total,
+        group0,
+        group_cnt);
+    int ok = cuda_ok(cudaGetLastError(),
+                     "attention output group slice quantize launch");
+    if (ok) {
+        /* The production 4x1024 row slice is bandwidth-bound; one wave per
+         * block was consistently faster than 2..32 waves on gfx1030. */
+        const uint32_t rows_per_block = cuda_rows_per_block_env_or_default(
+            "DS4_ROCM_TP_ATTN_A_RPB", 1u);
+        const dim3 grid(
+            (unsigned)((low_dim + rows_per_block - 1u) / rows_per_block),
+            n_rows,
+            1u);
+        grouped_q8_0_a_preq_warp8_kernel<<<
+            grid, rows_per_block * 32u>>>(
+                (float *)low->ptr,
+                out_a,
+                xq,
+                xscale,
+                group_dim,
+                rank,
+                group_cnt,
+                n_rows,
+                blocks,
+                1);
+        ok = cuda_ok(cudaGetLastError(),
+                     "attention output group slice launch");
+    }
+    rocm_leave_tensor_tier(previous_tier);
+    return ok;
+}
+
 extern "C" int ds4_gpu_attention_output_low_q8_tensor(
         ds4_gpu_tensor       *low,
         const void             *model_map,

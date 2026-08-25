@@ -44,10 +44,9 @@
 #include "ds4_distributed.h"
 #include "ds4_tp.h"
 
-/* Wave-2 multi-GPU types are needed in every build because the engine
- * struct embeds ds4_gpu_config and the placement table. ds4_layer_pack.h
- * is included unconditionally for the same reason (engine helpers call
- * the packer in multi-tier mode, but the headers are tiny and C-safe). */
+/* Multi-GPU types are needed in every build because the engine struct embeds
+ * ds4_gpu_config and the placement table. ds4_layer_pack.h is included
+ * unconditionally for the same reason. */
 #include "ds4_layer_pack.h"
 #include "ds4_gpu_mgpu.h"
 
@@ -103,6 +102,8 @@ static uint32_t metal_graph_cuda_tp_output_tiers_for_head(
     }
     return n;
 }
+
+enum { DS4_STREAMING_PREFILL_CACHE_SEED_MAX_TOKENS = 64 };
 
 #ifndef DS4_NO_GPU
 #include "ds4_gpu.h"
@@ -14981,8 +14982,6 @@ static void print_vec_stats(const char *name, const float *x, uint64_t n) {
  * tensor names follow the model stages rather than generic graph nodes.
  */
 
-enum { DS4_STREAMING_PREFILL_CACHE_SEED_MAX_TOKENS = 64 };
-
 typedef struct {
     /* Class P — per-tier replicated kernel scratch buffers.
      * Each used tier has its own copy; active_tier names the slot the
@@ -15141,7 +15140,13 @@ typedef struct {
     bool verify_small_batch_tp;
     uint32_t pipeline_capture_chunk_start;
     uint32_t pipeline_capture_chunk_len;
-    bool ssd_streaming; /* glm-branch SSD streaming; always false here */
+    /* Dynamic routed-expert residency.  The historical field name is kept
+     * because it is threaded through a large amount of graph code, but the
+     * execution contract is source-agnostic: selected experts can come from
+     * locked RAM or from the model file's SSD-backed descriptor. */
+    bool cpu_moe_offload;
+    bool ssd_moe_offload;
+    bool ssd_streaming; /* legacy single-device / GLM SSD graph mode */
 
     /* Optional MTP model state.  It has its own raw cache because the drafter
      * runs on speculative future tokens; target KV state is updated only after
@@ -16876,6 +16881,8 @@ static bool metal_graph_alloc_raw_cap(
         bool                    enable_mtp,
         const int              *placement,
         bool                    cuda_tensor_parallel,
+        bool                    dynamic_moe_offload,
+        bool                    ssd_moe_offload,
         const ds4_gpu_graph    *shared_prefill_workspace) {
     const int saved_dspark_exec_tier = g->dspark_exec_tier;
     memset(g, 0, sizeof(*g));
@@ -16888,6 +16895,8 @@ static bool metal_graph_alloc_raw_cap(
      * kernel-dispatch wrapper. NULL in single-tier callers (placement
      * was already NULL on entry). */
     g->placement = placement;
+    g->cpu_moe_offload = placement && dynamic_moe_offload;
+    g->ssd_moe_offload = g->cpu_moe_offload && ssd_moe_offload;
     g->cuda_tp_decode = placement && cuda_tensor_parallel;
     g->cuda_tp_attn = g->cuda_tp_decode && metal_graph_cuda_tp_attn_requested();
     g->cuda_tp_attn_peer_read = metal_graph_cuda_tp_attn_peer_read_requested();
@@ -16895,7 +16904,12 @@ static bool metal_graph_alloc_raw_cap(
     g->cuda_tp_attn_cache_dup = g->cuda_tp_attn_heads &&
                                 metal_graph_cuda_tp_attn_cache_dup_requested();
     g->cuda_tp_moe = g->cuda_tp_decode && metal_graph_cuda_tp_moe_requested();
-    g->cuda_tp_ep = g->cuda_tp_moe && cuda_tensor_parallel;
+    /* Host-resident experts are cached by selected top-k position, not by a
+     * permanent 0..127/128..255 ownership split.  Decode therefore uses the
+     * existing three-position-per-card TP path while the backend remaps the
+     * staged IDs into compact device slots. */
+    g->cuda_tp_ep = g->cuda_tp_moe && cuda_tensor_parallel &&
+                    !g->cpu_moe_offload;
     g->cuda_tp_ep_pack_exact =
         g->cuda_tp_ep && metal_graph_cuda_tp_ep_pack_exact_requested();
     g->cuda_tp_moe_delay_reduce = metal_graph_cuda_tp_moe_delay_reduce_requested();
@@ -16910,6 +16924,25 @@ static bool metal_graph_alloc_raw_cap(
     g->cuda_tp_prefill_ffn = g->cuda_tp_decode && metal_graph_cuda_tp_prefill_ffn_requested();
     g->cuda_tp_prefill_attn_output =
         g->cuda_tp_decode && metal_graph_cuda_tp_prefill_attn_output_requested();
+#ifdef DS4_ROCM_BUILD
+    /* The gfx1030 TP attention wrappers currently require all tensor
+     * descriptors passed to a launch to belong to its execution tier.  A
+     * V620 pair supports P2P transport, but handing the home-tier heads
+     * pointer directly to the partner wrapper is rejected before launch.
+     * Use the ordered xdev tail copy until peer-pointer execution has its own
+     * tested ROCm kernel contract. */
+    g->cuda_tp_attn_peer_read = false;
+    if (g->cpu_moe_offload) {
+        /* These CUDA-only shortcuts either hand a home-device selected view
+         * to the partner's RAM cache or fuse the peer routed add through a
+         * backend hook ROCm does not implement.  The ordinary three-buffer
+         * handoff and immediate 16 KiB xdev add are the correct ROCm path. */
+        g->cuda_tp_moe_peer_read = false;
+        g->cuda_tp_moe_peer_router = false;
+        g->cuda_tp_moe_pack_handoff = false;
+        g->cuda_tp_moe_delay_reduce = false;
+    }
+#endif
     g->cuda_q_norm_rope_fuse = metal_graph_cuda_q_norm_rope_fuse_requested();
     g->cuda_qkv_kv_rope_fuse = metal_graph_cuda_qkv_kv_rope_fuse_requested();
     g->cuda_qkv_pair = getenv("DS4_CUDA_NO_QKV_PAIR") == NULL;
@@ -16935,7 +16968,7 @@ static bool metal_graph_alloc_raw_cap(
          metal_graph_cuda_greedy_vec4_fallback_requested());
     if (g->cuda_tp_decode && metal_graph_cuda_tp_partner_tier(0) < 0) {
         fprintf(stderr,
-                "ds4: CUDA tensor parallelism requires an even multi-GPU placement; "
+                "ds4: GPU tensor parallelism requires an even multi-GPU placement; "
                 "have %d GPU tiers\n",
                 g_n_gpus);
         metal_graph_free(g);
@@ -16945,14 +16978,19 @@ static bool metal_graph_alloc_raw_cap(
         (g_ds4_shape.family != DS4_MODEL_FAMILY_DEEPSEEK4 ||
          (DS4_N_EXPERT & 1u) != 0u)) {
         fprintf(stderr,
-                "ds4: CUDA tensor parallelism requires an even-expert DeepSeek model\n");
+                "ds4: GPU tensor parallelism requires an even-expert DeepSeek model\n");
         metal_graph_free(g);
         return false;
     }
     if (g->cuda_tp_ep) {
         fprintf(stderr,
-                "ds4: CUDA routed MoE expert ownership enabled "
+                "ds4: GPU routed MoE expert ownership enabled "
                 "(half-resident decode and prefill)\n");
+    } else if (g->cpu_moe_offload && g->cuda_tp_moe) {
+        fprintf(stderr,
+                "ds4: GPU routed MoE uses %s top-k staging and "
+                "three selected positions per card\n",
+                g->ssd_moe_offload ? "SSD-backed" : "CPU-RAM");
     }
     g->mtp_enabled = enable_mtp;
     if (raw_cap == 0) raw_cap = 1;
@@ -17027,7 +17065,7 @@ static bool metal_graph_alloc_raw_cap(
          * turning memory pressure into a machine-wide lockup.
          */
         fprintf(stderr,
-                "ds4: CUDA using managed KV cache for ctx=%u "
+                "ds4: GPU backend using managed KV cache for ctx=%u "
                 "(kv cache %.2f GiB, context buffers %.2f GiB); "
                 "this may degrade performance but is needed for very large contexts\n",
                 ctx_size,
@@ -17054,7 +17092,7 @@ static bool metal_graph_alloc_raw_cap(
         for (int t = half; t < g_n_gpus; t++) {
             if (used_tier[t]) {
                 fprintf(stderr,
-                        "ds4: CUDA tensor parallelism expects layer homes in lower-half "
+                        "ds4: GPU tensor parallelism expects layer homes in lower-half "
                         "tiers; placement already uses tier %d\n",
                         t);
                 metal_graph_free(g);
@@ -17065,7 +17103,7 @@ static bool metal_graph_alloc_raw_cap(
             if (used_tier[t]) used_tier[t + half] = true;
         }
         fprintf(stderr,
-                "ds4: CUDA decode TP enabled: pairing lower-half tiers with "
+                "ds4: GPU decode TP enabled: pairing lower-half tiers with "
                 "upper-half tiers\n");
     }
     for (int t = 0; t < DS4_MAX_GPUS; t++) {
@@ -17264,8 +17302,8 @@ static bool metal_graph_alloc_raw_cap(
         ? metal_graph_cuda_tp_output_tiers(g, output_tp_tiers) : 0;
     if (g->cuda_tp_output && output_tp_ways < 2u) {
         fprintf(stderr,
-                "ds4: CUDA output TP requires output head tier %d to be in "
-                "the lower half of the CUDA placement\n",
+                "ds4: GPU output TP requires output head tier %d to be in "
+                "the lower half of the GPU placement\n",
                 g->head_tier);
         metal_graph_free(g);
         return false;
@@ -17519,7 +17557,8 @@ static bool metal_graph_alloc(
     /* single-tier convenience wrapper; placement=NULL routes
      * all per-layer allocations to tier 0. */
     return metal_graph_alloc_raw_cap(g, weights, layer, DS4_N_SWA, DS4_N_SWA,
-                                     1, false, NULL, false, NULL);
+                                     1, false, NULL, false, false, false,
+                                     NULL);
 }
 
 static bool metal_graph_install_model_spans(
@@ -21187,7 +21226,7 @@ static bool metal_graph_decode_cuda_selected_load(
 
     if (profile) {
         fprintf(stderr,
-                "ds4: CUDA streaming selected load layer=%u sync=%.3f ms read=%.3f ms load=%.3f ms resume=%.3f ms total=%.3f ms\n",
+                "ds4: GPU streaming selected load layer=%u sync=%.3f ms read=%.3f ms load=%.3f ms resume=%.3f ms total=%.3f ms\n",
                 il,
                 (t_sync - t0) * 1000.0,
                 (t_read - t_sync) * 1000.0,
@@ -21227,12 +21266,12 @@ static bool metal_graph_cuda_stream_prefill_batch_selected_load(
     }
 
     if ((uint64_t)n_tokens > UINT64_MAX / (uint64_t)DS4_N_EXPERT_USED) {
-        fprintf(stderr, "ds4: CUDA streaming prefill selected-id count overflow at layer %u\n", il);
+        fprintf(stderr, "ds4: GPU streaming prefill selected-id count overflow at layer %u\n", il);
         return false;
     }
     const uint64_t n_ids64 = (uint64_t)n_tokens * DS4_N_EXPERT_USED;
     if (n_ids64 == 0 || n_ids64 > SIZE_MAX / sizeof(int32_t)) {
-        fprintf(stderr, "ds4: CUDA streaming prefill selected-id byte size overflow at layer %u\n", il);
+        fprintf(stderr, "ds4: GPU streaming prefill selected-id byte size overflow at layer %u\n", il);
         return false;
     }
 
@@ -21270,7 +21309,7 @@ static bool metal_graph_cuda_stream_prefill_batch_selected_load(
 
     if (profile) {
         fprintf(stderr,
-                "ds4: CUDA streaming prefill batch selected load layer=%u tokens=%u sync=%.3f ms read=%.3f ms load=%.3f ms resume=%.3f ms total=%.3f ms\n",
+                "ds4: GPU streaming prefill batch selected load layer=%u tokens=%u sync=%.3f ms read=%.3f ms load=%.3f ms resume=%.3f ms total=%.3f ms\n",
                 il,
                 n_tokens,
                 (t_sync - t0) * 1000.0,
@@ -21769,6 +21808,50 @@ static bool metal_graph_borrow_tensor_view(
     view->bytes = bytes;
     view->owner = 0;
     view->device_id = base->device_id;
+    return true;
+}
+
+static bool metal_graph_dynamic_moe_prepare_selected(
+        const ds4_gpu_graph      *g,
+        const ds4_model          *model,
+        const ds4_layer_weights  *layer,
+        uint32_t                  il,
+        const ds4_gpu_tensor     *selected,
+        uint32_t                  n_tokens,
+        uint32_t                  n_selected,
+        int                       home_tier,
+        int                       partner_tier,
+        uint64_t                  selected_event) {
+    if (!g || !g->cpu_moe_offload) return true;
+    uint64_t gate_expert_bytes = 0;
+    uint64_t down_expert_bytes = 0;
+    if (!model || !layer || !selected || n_tokens == 0 || n_selected == 0 ||
+        !streaming_layer_gate_down_expert_bytes(
+                layer, &gate_expert_bytes, &down_expert_bytes)) {
+        fprintf(stderr,
+                "ds4: invalid %s expert staging request for layer %u\n",
+                g->ssd_moe_offload ? "SSD-backed" : "CPU-RAM", il);
+        return false;
+    }
+    const ds4_gpu_stream_expert_table table =
+        graph_stream_expert_table_make(model, layer, il,
+                                       gate_expert_bytes,
+                                       down_expert_bytes);
+    const int prepared = selected_event != 0
+        ? ds4_gpu_cpu_moe_offload_prepare_selected_after_event(
+                &table, selected, n_tokens, n_selected,
+                home_tier, partner_tier, selected_event)
+        : ds4_gpu_cpu_moe_offload_prepare_selected(
+                &table, selected, n_tokens, n_selected,
+                home_tier, partner_tier);
+    if (!prepared) {
+        fprintf(stderr,
+                "ds4: %s top-k expert staging failed for layer %u "
+                "(%u rows, %u selected per row, tiers %d/%d)\n",
+                g->ssd_moe_offload ? "SSD-backed" : "CPU-RAM",
+                il, n_tokens, n_selected, home_tier, partner_tier);
+        return false;
+    }
     return true;
 }
 
@@ -23089,7 +23172,7 @@ static bool metal_graph_encode_decode_layer_phase(
             !metal_graph_debug_wants("kqv_back", il, pos);
         if (cuda_tp_attn_heads_requested && !cuda_tp_attn_heads_active) {
             fprintf(stderr,
-                    "ds4: CUDA decode TP cannot split attention heads for tier %d "
+                    "ds4: GPU decode TP cannot split attention heads for tier %d "
                     "(partner=%d heads=%u peer=%d)\n",
                     cuda_tp_home_tier,
                     cuda_tp_partner_tier,
@@ -23388,7 +23471,7 @@ static bool metal_graph_encode_decode_layer_phase(
     }
     if (ok && cuda_tp_attn_requested && !cuda_tp_attn) {
         fprintf(stderr,
-                "ds4: CUDA decode TP cannot split attention output for tier %d "
+                "ds4: GPU decode TP cannot split attention output for tier %d "
                 "(partner=%d groups=%u)\n",
                 cuda_tp_home_tier, cuda_tp_partner_tier, n_groups);
         ok = false;
@@ -23936,7 +24019,12 @@ static bool metal_graph_encode_decode_layer_phase(
         g->routed_out_by_tier[cuda_tp_partner_tier] &&
         g->tp_peer_tmp_by_tier[cuda_tp_home_tier] &&
         g->tp_peer_tmp_by_tier[cuda_tp_partner_tier];
-    const bool cuda_tp_ep = cuda_tp_moe && g->cuda_tp_ep;
+    /* CPU-RAM expert caches are keyed by selected position/ID, not a fixed
+     * expert-ID half.  Keep them on the generic three-position-per-card path
+     * unconditionally; in particular they must never reach the ROCm
+     * one-owned entry point (which remains unavailable). */
+    const bool cuda_tp_ep = cuda_tp_moe && g->cuda_tp_ep &&
+                            !g->cpu_moe_offload;
     const bool cuda_tp_moe_delay_reduce =
         cuda_tp_moe &&
         g->cuda_tp_moe_delay_reduce &&
@@ -23951,14 +24039,24 @@ static bool metal_graph_encode_decode_layer_phase(
     bool cuda_tp_ep_dual_prequant = false;
     uint64_t cuda_tp_ep_return_bytes = 0;
     bool cuda_tp_shared_fold_peer_tmp = false;
+    bool dynamic_moe_shared_gate_up_early = false;
     if (ok && cuda_tp_moe_requested && !cuda_tp_moe) {
         fprintf(stderr,
-                "ds4: CUDA decode TP cannot split routed MoE for tier %d "
+                "ds4: GPU decode TP cannot split routed MoE for tier %d "
                 "(partner=%d experts=%u)\n",
                 cuda_tp_home_tier, cuda_tp_partner_tier, DS4_N_EXPERT_USED);
         ok = false;
     }
     if (ok && cuda_tp_moe) {
+        uint64_t selected_event = 0;
+        const bool dynamic_moe_shared_overlap =
+            g->cpu_moe_offload && fuse_shared_gate_up &&
+            router_shared_done == 0 && !cuda_tp_shared &&
+            !cuda_tp_shared_fold && !decode_stage_profile;
+        if (dynamic_moe_shared_overlap) {
+            ok = ds4_gpu_signal_selected_readback_ready(
+                    &selected_event) != 0;
+        }
         const uint32_t tp_experts = cuda_tp_ep
             ? DS4_N_EXPERT_USED : DS4_N_EXPERT_USED / 2u;
         const uint64_t tp_selected_bytes = (uint64_t)tp_experts * sizeof(int32_t);
@@ -24108,6 +24206,37 @@ static bool metal_graph_encode_decode_layer_phase(
                                           tp_weights_bytes) != 0;
         }
 
+        /* Record router completion before the handoff above, then restore the
+         * home context and queue shared gate/up behind only that tiny handoff.
+         * The event-aware selected-ID readback waits for the router rather
+         * than the later shared projection, so RAM/SSD lookup and H2D staging
+         * overlap useful home-GPU work. */
+        if (ok && dynamic_moe_shared_overlap) {
+            ok = ds4_gpu_set_current_device(cuda_tp_home_tier) == 0;
+            if (ok) {
+                ok = ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(
+                        metal_graph_shared_gate(g),
+                        metal_graph_shared_up(g),
+                        metal_graph_shared_mid(g),
+                        model->map,
+                        model->size,
+                        layer->ffn_gate_shexp->abs_offset,
+                        layer->ffn_up_shexp->abs_offset,
+                        DS4_N_EMBD,
+                        shared_dim,
+                        metal_graph_ffn_norm(g),
+                        DS4_SWIGLU_CLAMP_EXP) != 0;
+                dynamic_moe_shared_gate_up_early = ok;
+            }
+        }
+        if (ok) {
+            ok = metal_graph_dynamic_moe_prepare_selected(
+                    g, model, layer, il, metal_graph_router_selected(g),
+                    1u, DS4_N_EXPERT_USED,
+                    cuda_tp_home_tier, cuda_tp_partner_tier,
+                    selected_event);
+        }
+
         bool switched_to_partner = false;
         if (ok) {
             ok = ds4_gpu_set_current_device(cuda_tp_partner_tier) == 0;
@@ -24168,7 +24297,7 @@ static bool metal_graph_encode_decode_layer_phase(
                         DS4_N_EXPERT,
                         tp_experts,
                         DS4_SWIGLU_CLAMP_EXP,
-                        peer_ffn_norm, NULL, 0, false) != 0;
+                        peer_ffn_norm, NULL, il, false) != 0;
             }
         }
 #if !defined(__APPLE__)
@@ -24249,7 +24378,7 @@ static bool metal_graph_encode_decode_layer_phase(
                         DS4_N_EXPERT,
                         tp_experts,
                         DS4_SWIGLU_CLAMP_EXP,
-                        metal_graph_ffn_norm(g), NULL, 0, false) != 0;
+                        metal_graph_ffn_norm(g), NULL, il, false) != 0;
             }
         }
 #if !defined(__APPLE__)
@@ -24842,7 +24971,8 @@ static bool metal_graph_encode_decode_layer_phase(
             if (ok) ok = ds4_gpu_swiglu_tensor(metal_graph_shared_mid(g), metal_graph_shared_gate(g), metal_graph_shared_up(g),
                                                tp_half, DS4_SWIGLU_CLAMP_EXP, 1.0f) != 0;
         }
-    } else if (ok && fuse_shared_gate_up && router_shared_done == 0) {
+    } else if (ok && fuse_shared_gate_up && router_shared_done == 0 &&
+               !dynamic_moe_shared_gate_up_early) {
         ok = ds4_gpu_shared_gate_up_swiglu_q8_0_tensor(metal_graph_shared_gate(g),
                                                          metal_graph_shared_up(g),
                                                          metal_graph_shared_mid(g),
@@ -24854,7 +24984,8 @@ static bool metal_graph_encode_decode_layer_phase(
                                                          shared_dim,
                                                          metal_graph_ffn_norm(g),
                                                          DS4_SWIGLU_CLAMP_EXP) != 0;
-    } else if (router_shared_done == 0) {
+    } else if (router_shared_done == 0 &&
+               !dynamic_moe_shared_gate_up_early) {
         if (ok) ok = metal_graph_matmul_dense_quant_tensor(metal_graph_shared_gate(g),
                                                            model,
                                                            layer->ffn_gate_shexp,
@@ -25229,7 +25360,7 @@ static bool metal_graph_encode_output_head(
                                                         tp_vhalf,
                                                         metal_graph_output_norm(g),
                                                         1);
-    } else if (ok && g->cuda_tp_ep && g->cuda_tp_output) {
+    } else if (ok && g->cuda_tp_output) {
         ok = metal_graph_output_logits_head_matmul(
                 g, model, weights, metal_graph_output_norm(g),
                 metal_graph_logits(g), 1, vocab_dim);
@@ -25638,16 +25769,21 @@ static bool metal_graph_output_logits_head_matmul(
                                         (uint64_t)r * split_count[i] *
                                             sizeof(float),
                                         split_count[i] * sizeof(float));
-                ok = dst && src &&
-                     ds4_gpu_tensor_copy_xdev(dst,
-                                              src,
-                                              split_count[i] *
-                                                  sizeof(float)) != 0;
+                ok = dst && src;
+                /* The one-row decode head computes its home shard directly
+                 * in dst_logits.  Do not enqueue an overlapping D2D copy of
+                 * that exact range; batched/speculative callers with a
+                 * distinct destination still take the normal gather path. */
+                if (ok && dst->ptr != src->ptr) {
+                    ok = ds4_gpu_tensor_copy_xdev(
+                            dst, src,
+                            split_count[i] * sizeof(float)) != 0;
+                }
                 ds4_gpu_tensor_free(src);
                 ds4_gpu_tensor_free(dst);
             }
         }
-    } else if (ok && !(g->cuda_tp_ep && g->cuda_tp_output)) {
+    } else if (ok && !g->cuda_tp_output) {
         ok = metal_graph_matmul_dense_quant_tensor(logits,
                                                    model,
                                                    weights->output,
@@ -25656,7 +25792,7 @@ static bool metal_graph_output_logits_head_matmul(
                                                    output_norm,
                                                    head_rows);
     } else if (ok) {
-        /* The expert-parallel cache stores only output vocabulary shards, so
+        /* The GPU-TP cache stores only output vocabulary shards, so
          * a single-device full-head fallback would access uncached weights. */
         ok = false;
     }
@@ -30297,7 +30433,8 @@ static bool metal_graph_encode_layer_ffn_batch(
         g->tp_world == 2 &&
         g->tp_batch_out && g->tp_batch_in;
     const bool cuda_tp_owned_batch_moe =
-        g->cuda_tp_ep && g->cuda_tp_prefill_ffn;
+        (g->cuda_tp_ep || g->cpu_moe_offload) &&
+        g->cuda_tp_prefill_ffn;
     if (ok && cuda_tp_owned_batch_moe) {
         ok = metal_graph_encode_mixed_routed_rows(
                 g, decode_items, decode_count, model, layer, il, n_tokens);
@@ -35049,7 +35186,7 @@ static bool metal_graph_prefill_layer_major(
         return false;
     }
     (void)ds4_gpu_stream_expert_cache_release_layer_cache();
-    if (g->ssd_streaming) ds4_gpu_release_q8_f16_cache();
+    if (g->ssd_streaming && !ds4_gpu_release_q8_f16_cache()) return false;
 #endif
     if (!metal_graph_seed_streaming_expert_cache_from_hotlist(g, model, weights)) {
         return false;
@@ -36529,7 +36666,8 @@ static int metal_graph_prompt_logits_test(
     /* diagnostic single-tier callsite; placement=NULL. */
     bool ok = metal_graph_alloc_raw_cap(&g, weights, &weights->layer[0],
                                         raw_cap, (uint32_t)ctx_size,
-                                        (uint32_t)n_test, false, NULL, false, NULL);
+                                        (uint32_t)n_test, false, NULL, false,
+                                        false, false, NULL);
     if (!ok) {
         metal_graph_free(&g);
         fprintf(stderr, "ds4: failed to initialize Metal graph prompt test runtime\n");
@@ -36889,6 +37027,11 @@ struct ds4_engine {
     bool dspark_strict;
     bool dspark_exact_sampling;
     bool cuda_tensor_parallel;
+    bool cpu_moe_offload;
+    bool cpu_moe_offload_explicit;
+    uint64_t cpu_moe_cache_bytes_per_tier;
+    uint64_t moe_cache_bytes_by_tier[DS4_MAX_GPUS];
+    uint64_t resident_weight_bytes[DS4_MAX_GPUS];
     bool glm_tp_token_prefill;
     bool ssd_streaming;
     bool ssd_streaming_cold;
@@ -36903,11 +37046,9 @@ struct ds4_engine {
     ds4_gpu_graph shared_prefill_workspace;
 #endif
 
-    /* Wave-2 multi-GPU placement scaffolding: optional multi-GPU placement
-     * state. Zero-initialized for every existing caller (gpu_cfg == NULL)
-     * via xcalloc, so the single-tier path observes identical engine
-     * state to pre-multi-GPU CLI main. multi_tier == 1 is the gate for all
-     * new code paths. */
+    /* Multi-GPU placement state. Zero-initialized for every existing caller
+     * (gpu_cfg == NULL) via xcalloc, so the single-tier path observes the
+     * legacy engine state. multi_tier == 1 gates the placement-aware paths. */
     ds4_gpu_config gpu_cfg;
     int            placement[DS4_MAX_LAYER + 2];
     int            n_placement_entries;
@@ -48734,7 +48875,8 @@ static int generate_metal_graph_raw_swa(
     /* diagnostic single-tier callsite; placement=NULL. */
     bool ok = metal_graph_alloc_raw_cap(&g, weights, &weights->layer[0],
                                         raw_cap, (uint32_t)ctx_size,
-                                        prefill_cap, false, NULL, false, NULL);
+                                        prefill_cap, false, NULL, false,
+                                        false, false, NULL);
     if (!ok) {
         fprintf(stderr, "ds4: failed to allocate GPU graph runtime\n");
         return 1;
@@ -48977,7 +49119,10 @@ static uint32_t engine_planner_raw_cap(int ctx_size, uint32_t prefill_cap) {
     uint32_t raw_cap = (uint32_t)wanted;
     if (raw_cap < raw_window) raw_cap = raw_window;
 
-    /* Env override (matches metal_graph_raw_cap_for_context behavior). */
+    /* Metal-only diagnostic override.  ROCm runtime deliberately ignores
+     * this knob, so its planner must ignore it too or a small inherited value
+     * can under-reserve gigabytes of long-context KV before expert budgeting. */
+#ifndef DS4_ROCM_BUILD
     const char *env = getenv("DS4_METAL_GRAPH_RAW_CAP");
     if (env && env[0]) {
         char *endp = NULL;
@@ -48989,6 +49134,7 @@ static uint32_t engine_planner_raw_cap(int ctx_size, uint32_t prefill_cap) {
             if (raw_cap < raw_window) raw_cap = raw_window;
         }
     }
+#endif
     return raw_cap;
 }
 
@@ -49105,7 +49251,10 @@ static size_t engine_per_layer_kv_bytes_planner(uint32_t il,
  * compile-time aliases used here are byte-equivalent.
  *
  * Visible in both GPU and DS4_NO_GPU builds. */
-static size_t engine_per_tier_graph_overhead_bytes(const ds4_engine *e) {
+static size_t engine_per_tier_graph_overhead_components(
+        const ds4_engine *e,
+        size_t           *shared_prefill_out) {
+    if (shared_prefill_out) *shared_prefill_out = 0;
 #ifndef DS4_NO_GPU
     if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) {
         const int est_ctx = e && e->placement_ctx_hint > 0 ?
@@ -49211,6 +49360,7 @@ static size_t engine_per_tier_graph_overhead_bytes(const ds4_engine *e) {
     const uint64_t pc = (uint64_t)prefill_cap;
 
     size_t total = 0;
+    size_t shared_prefill = 0;
 
     /* === Class P decode HC scratch (mirrors ds4.c:10664-10686). The
      * hc_pre/hc_post/hc_comb buffers are VIEWS of hc_split and are NOT
@@ -49270,48 +49420,61 @@ static size_t engine_per_tier_graph_overhead_bytes(const ds4_engine *e) {
      * These are the LARGEST per-tier allocations (e.g. batch_cur_hc =
      * pc * hc_dim * float = ~256 MiB at default prefill_cap=4096). Without
      * them the pre-subtract is meaningless for any non-trivial ctx. === */
-    total += pc * hc_dim * sizeof(float);                  /* batch_cur_hc_by_tier */
-    total += pc * hc_dim * sizeof(float);                  /* batch_next_hc_by_tier */
-    total += pc * hc_dim * sizeof(float);                  /* batch_flat_hc_by_tier */
-    total += pc * mix_hc * sizeof(float);                  /* batch_hc_mix_by_tier */
-    total += pc * mix_hc * sizeof(float);                  /* batch_hc_split_by_tier */
-    total += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_attn_cur_by_tier */
-    total += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_attn_norm_by_tier */
-    total += pc * q_rank * sizeof(float);                  /* batch_qr_by_tier */
-    total += pc * q_rank * sizeof(float);                  /* batch_qr_norm_by_tier */
-    total += pc * q_dim * sizeof(float);                   /* batch_q_by_tier */
-    total += pc * (uint64_t)DS4_N_HEAD_DIM * sizeof(float);/* batch_kv_raw_by_tier */
-    total += pc * (uint64_t)DS4_N_HEAD_DIM * sizeof(float);/* batch_kv_by_tier */
-    total += pc * comp_width_max * sizeof(float);          /* batch_comp_kv_by_tier */
-    total += pc * comp_width_max * sizeof(float);          /* batch_comp_sc_by_tier */
-    total += pc * indexer_q_dim * sizeof(float);           /* batch_indexer_q_by_tier */
-    total += pc * (uint64_t)DS4_N_INDEXER_HEAD * sizeof(float); /* batch_indexer_weights */
-    total += pc * q_dim * sizeof(float);                   /* batch_heads_by_tier */
-    total += pc * low_dim * sizeof(float);                 /* batch_attn_low_by_tier */
-    total += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_attn_out_by_tier */
-    total += pc * group_dim * sizeof(float);               /* batch_group_tmp_by_tier */
-    total += pc * (uint64_t)DS4_N_LORA_O * sizeof(float);  /* batch_low_tmp_by_tier */
-    total += pc * hc_dim * sizeof(float);                  /* batch_after_attn_hc_by_tier */
-    total += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_ffn_cur_by_tier */
-    total += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_ffn_norm_by_tier */
-    total += pc * shared_dim * sizeof(float);              /* batch_shared_gate_by_tier */
-    total += pc * shared_dim * sizeof(float);              /* batch_shared_up_by_tier */
-    total += pc * shared_dim * sizeof(float);              /* batch_shared_mid_by_tier */
-    total += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_shared_out_by_tier */
-    total += pc * (uint64_t)DS4_N_EXPERT * sizeof(float);  /* batch_router_logits_by_tier */
-    total += pc * (uint64_t)DS4_N_EXPERT * sizeof(float);  /* batch_router_probs_by_tier */
-    total += pc * (uint64_t)DS4_N_EXPERT_USED * sizeof(int);   /* batch_router_selected */
-    total += pc * (uint64_t)DS4_N_EXPERT_USED * sizeof(float); /* batch_router_weights */
-    total += pc * (uint64_t)DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float); /* batch_routed_gate */
-    total += pc * (uint64_t)DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float); /* batch_routed_up */
-    total += pc * (uint64_t)DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float); /* batch_routed_mid */
-    total += pc * (uint64_t)DS4_N_EXPERT_USED * DS4_N_EMBD * sizeof(float);     /* batch_routed_down */
-    total += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_routed_out_by_tier */
-    total += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_ffn_out_by_tier */
+    shared_prefill += pc * hc_dim * sizeof(float);                  /* batch_cur_hc_by_tier */
+    shared_prefill += pc * hc_dim * sizeof(float);                  /* batch_next_hc_by_tier */
+    shared_prefill += pc * hc_dim * sizeof(float);                  /* batch_flat_hc_by_tier */
+    shared_prefill += pc * mix_hc * sizeof(float);                  /* batch_hc_mix_by_tier */
+    shared_prefill += pc * mix_hc * sizeof(float);                  /* batch_hc_split_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_attn_cur_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_attn_norm_by_tier */
+    shared_prefill += pc * q_rank * sizeof(float);                  /* batch_qr_by_tier */
+    shared_prefill += pc * q_rank * sizeof(float);                  /* batch_qr_norm_by_tier */
+    shared_prefill += pc * q_dim * sizeof(float);                   /* batch_q_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_HEAD_DIM * sizeof(float);/* batch_kv_raw_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_HEAD_DIM * sizeof(float);/* batch_kv_by_tier */
+    shared_prefill += pc * comp_width_max * sizeof(float);          /* batch_comp_kv_by_tier */
+    shared_prefill += pc * comp_width_max * sizeof(float);          /* batch_comp_sc_by_tier */
+    shared_prefill += pc * indexer_q_dim * sizeof(float);           /* batch_indexer_q_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_INDEXER_HEAD * sizeof(float); /* batch_indexer_weights */
+    shared_prefill += pc * q_dim * sizeof(float);                   /* batch_heads_by_tier */
+    shared_prefill += pc * low_dim * sizeof(float);                 /* batch_attn_low_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_attn_out_by_tier */
+    shared_prefill += pc * group_dim * sizeof(float);               /* batch_group_tmp_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_LORA_O * sizeof(float);  /* batch_low_tmp_by_tier */
+    shared_prefill += pc * hc_dim * sizeof(float);                  /* batch_after_attn_hc_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_ffn_cur_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_ffn_norm_by_tier */
+    shared_prefill += pc * shared_dim * sizeof(float);              /* batch_shared_gate_by_tier */
+    shared_prefill += pc * shared_dim * sizeof(float);              /* batch_shared_up_by_tier */
+    shared_prefill += pc * shared_dim * sizeof(float);              /* batch_shared_mid_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_shared_out_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EXPERT * sizeof(float);  /* batch_router_logits_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EXPERT * sizeof(float);  /* batch_router_probs_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EXPERT_USED * sizeof(int);   /* batch_router_selected */
+    shared_prefill += pc * (uint64_t)DS4_N_EXPERT_USED * sizeof(float); /* batch_router_weights */
+    shared_prefill += pc * (uint64_t)DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float); /* batch_routed_gate */
+    shared_prefill += pc * (uint64_t)DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float); /* batch_routed_up */
+    shared_prefill += pc * (uint64_t)DS4_N_EXPERT_USED * routed_mid_dim * sizeof(float); /* batch_routed_mid */
+    shared_prefill += pc * (uint64_t)DS4_N_EXPERT_USED * DS4_N_EMBD * sizeof(float);     /* batch_routed_down */
+    shared_prefill += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_routed_out_by_tier */
+    shared_prefill += pc * (uint64_t)DS4_N_EMBD * sizeof(float);    /* batch_ffn_out_by_tier */
 
     /* === Class E embedding-tier prefill_tokens (mirrors ds4.c:10844).
      * Charged to ALL tiers conservatively. Negligible (pc * int32). === */
-    total += pc * sizeof(int32_t);                         /* prefill_tokens_by_tier */
+    shared_prefill += pc * sizeof(int32_t);                /* prefill_tokens_by_tier */
+    if (DS4_PLANNER_ATTN_COMP_CACHE_F16) {
+        shared_prefill += pc * q_dim * sizeof(uint16_t);   /* batch_q_half */
+    }
+    shared_prefill += (uint64_t)DS4_N_LAYER *
+        DS4_STREAMING_PREFILL_CACHE_SEED_MAX_TOKENS *
+        DS4_N_EXPERT_USED * sizeof(int32_t);               /* prefill_seed_router_selected */
+
+    if (shared_prefill > SIZE_MAX - total) {
+        total = SIZE_MAX;
+    } else {
+        total += shared_prefill;
+    }
+    if (shared_prefill_out) *shared_prefill_out = shared_prefill;
 
     /* === Head-tier-only extras (mirrors ds4.c:10806-10816). Charged
      * conservatively to EVERY tier. === */
@@ -49325,6 +49488,42 @@ static size_t engine_per_tier_graph_overhead_bytes(const ds4_engine *e) {
     total += output_logits_elems * sizeof(float);          /* logits_by_tier */
 
     return total;
+}
+
+static size_t engine_per_tier_graph_overhead_bytes(const ds4_engine *e) {
+    return engine_per_tier_graph_overhead_components(e, NULL);
+}
+
+static size_t engine_per_tier_shared_prefill_workspace_bytes(
+        const ds4_engine *e) {
+    size_t shared = 0;
+    (void)engine_per_tier_graph_overhead_components(e, &shared);
+    return shared;
+}
+
+/* Dynamic expert residency is installed before session graphs exist, so its
+ * cache budget must leave room for every future graph allocation.  Batched
+ * DeepSeek sessions share the large prefill workspace but keep decode scratch
+ * per session; charge those components separately.  Keep this pure planner
+ * helper visible in DS4_NO_GPU test builds as well as production ROCm builds. */
+static uint64_t engine_dynamic_moe_future_graph_bytes(
+        const ds4_engine *e) {
+    if (!e) return 0;
+    const uint64_t one =
+        (uint64_t)engine_per_tier_graph_overhead_bytes(e);
+    if (DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA) return one;
+
+    const uint32_t sessions = engine_placement_session_count(e);
+    if (sessions <= 1u) return one;
+    if (!e->share_session_prefill_workspace) {
+        return ds4_mul_sat_u64(one, sessions);
+    }
+
+    const uint64_t shared =
+        (uint64_t)engine_per_tier_shared_prefill_workspace_bytes(e);
+    if (shared > one) return UINT64_MAX;
+    return ds4_add_sat_u64(
+        shared, ds4_mul_sat_u64(one - shared, sessions));
 }
 
 /* =========================================================================
@@ -52579,7 +52778,8 @@ int ds4_engine_collect_imatrix(ds4_engine *e,
     /* diagnostic single-tier callsite; placement=NULL. */
     bool ok = metal_graph_alloc_raw_cap(&g, weights, &weights->layer[0],
                                         raw_cap, (uint32_t)ctx_size,
-                                        prefill_cap, false, NULL, false, NULL);
+                                        prefill_cap, false, NULL, false,
+                                        false, false, NULL);
     if (!ok) {
         fprintf(stderr, "ds4: failed to allocate imatrix Metal graph runtime\n");
         free(dataset);
@@ -56176,15 +56376,12 @@ static void model_warm_weights_sharded(const ds4_model *m,
 }
 
 /* =========================================================================
- * Wave-2 multi-GPU placement scaffolding: engine placement helpers.
+ * Multi-GPU placement and tensor-parallel engine helpers.
  * =========================================================================
  *
- * These helpers compute and install the multi-GPU layer placement table.
- * They are reached only when ds4_engine_create_with_gpu_config is called
- * with a non-NULL ds4_gpu_config. When the caller passes NULL (every
- * existing caller — ds4_engine_open shim, ds4_test, ds4_cli, ds4_server,
- * ds4_bench, ds4_eval, ds4_agent), these helpers are not invoked and the
- * engine state is byte-equivalent to the pre-multi-GPU CLI main branch.
+ * These helpers compute and install the multi-GPU layer placement table and
+ * are reached when ds4_engine_create_with_gpu_config receives a non-NULL
+ * device configuration.
  */
 
 /* Classify each model tensor by its placement entry.
@@ -56270,6 +56467,33 @@ static bool engine_cuda_tp_decode_requested(const ds4_engine *e);
 static bool engine_cuda_tp_ep_requested(const ds4_engine *e);
 static bool engine_cuda_tp_output_env_requested(void);
 
+static bool engine_dynamic_moe_source_requested(const ds4_engine *e) {
+    if (!e || !engine_cuda_tp_ep_requested(e)) return false;
+    if (e->cpu_moe_offload) return true;
+#ifdef DS4_ROCM_BUILD
+    return e->ssd_streaming;
+#else
+    return false;
+#endif
+}
+
+static bool engine_ssd_tp_moe_source_requested(const ds4_engine *e) {
+#ifdef DS4_ROCM_BUILD
+    return engine_dynamic_moe_source_requested(e) && e->ssd_streaming;
+#else
+    (void)e;
+    return false;
+#endif
+}
+
+static bool engine_tensor_is_dynamic_moe_sourced(
+        const ds4_engine *e,
+        const ds4_tensor *t,
+        int               entry) {
+    return engine_dynamic_moe_source_requested(e) &&
+           engine_deepseek_routed_expert_tensor(e, t, entry, NULL);
+}
+
 /* Compute per-entry byte footprint estimates. Walks the tensor table once
  * and adds each tensor's bytes to its entry bucket. Also adds a per-layer
  * KV/scratch estimate so the packer's budget math reflects runtime
@@ -56292,8 +56516,15 @@ static int engine_compute_entry_bytes(const ds4_engine *e, size_t *out) {
             continue;
         }
         uint64_t expert_bytes = 0;
-        if (cuda_tp_ep &&
-            engine_deepseek_routed_expert_tensor(e, t, entry, &expert_bytes)) {
+        const bool routed_expert =
+            engine_deepseek_routed_expert_tensor(e, t, entry, &expert_bytes);
+        if (engine_dynamic_moe_source_requested(e) && routed_expert) {
+            /* Routed tensors live behind the backend's dynamic RAM/SSD
+             * expert source and are staged on demand.  They consume neither
+             * permanent device cache nor a whole-layer placement bucket. */
+            continue;
+        }
+        if (cuda_tp_ep && routed_expert) {
             out[entry] += expert_bytes * (DS4_N_EXPERT / 2u);
         } else {
             out[entry] += t->bytes;
@@ -56408,7 +56639,8 @@ static int engine_cuda_tp_output_shard_span(
 
 static int engine_reserve_cuda_ep_output_shards(
         const ds4_engine       *e,
-        ds4_layer_pack_config  *pcfg) {
+        ds4_layer_pack_config  *pcfg,
+        bool                    quiet) {
     if (!e || !pcfg || !engine_cuda_tp_output_env_requested()) return 0;
     const int n_stages = pcfg->n_gpus / 2;
     const int head_tier = n_stages - 1;
@@ -56420,12 +56652,14 @@ static int engine_reserve_cuda_ep_output_shards(
         (void)source_offset;
         if (shard < 0 || (shard > 0 &&
             shard_bytes > pcfg->gpu_budget_bytes[tier])) {
-            fprintf(stderr,
-                    "ds4: CUDA EP output shard cannot fit tier %d "
-                    "(need %.2f GiB, budget %.2f GiB)\n",
-                    tier,
-                    (double)shard_bytes / 1073741824.0,
-                    (double)pcfg->gpu_budget_bytes[tier] / 1073741824.0);
+            if (!quiet) {
+                fprintf(stderr,
+                        "ds4: GPU EP output shard cannot fit tier %d "
+                        "(need %.2f GiB, budget %.2f GiB)\n",
+                        tier,
+                        (double)shard_bytes / 1073741824.0,
+                        (double)pcfg->gpu_budget_bytes[tier] / 1073741824.0);
+            }
             return -1;
         }
         if (shard > 0) pcfg->gpu_budget_bytes[tier] -= (size_t)shard_bytes;
@@ -56474,7 +56708,7 @@ static void engine_adjust_output_head_for_cuda_tp(ds4_engine *e,
     }
     if (target >= 0) {
         fprintf(stderr,
-                "ds4: CUDA output TP moved output head from tier %d to "
+                "ds4: GPU output TP moved output head from tier %d to "
                 "lower-half tier %d so the head can use partner tier %d\n",
                 head_tier,
                 target,
@@ -56487,7 +56721,8 @@ static int engine_compute_cuda_ep_placement(
         const size_t                *entry_bytes,
         int                          n_entries,
         const ds4_layer_pack_config *pcfg,
-        int                         *placement) {
+        int                         *placement,
+        bool                         quiet) {
     if (!entry_bytes || !pcfg || !placement ||
         n_entries != (int)DS4_N_LAYER + 2 ||
         pcfg->n_gpus < 2 || (pcfg->n_gpus & 1) != 0) {
@@ -56525,12 +56760,14 @@ static int engine_compute_cuda_ep_placement(
         const uint64_t partner_budget =
             pcfg->gpu_budget_bytes[stage + n_stages];
         if (fixed_here > home_budget) {
-            fprintf(stderr,
-                    "ds4: CUDA EP fixed weights do not fit stage %d home "
-                    "(need %.2f GiB, budget %.2f GiB)\n",
-                    stage,
-                    (double)fixed_here / 1073741824.0,
-                    (double)home_budget / 1073741824.0);
+            if (!quiet) {
+                fprintf(stderr,
+                        "ds4: GPU EP fixed weights do not fit stage %d home "
+                        "(need %.2f GiB, budget %.2f GiB)\n",
+                        stage,
+                        (double)fixed_here / 1073741824.0,
+                        (double)home_budget / 1073741824.0);
+            }
             return -1;
         }
         const uint64_t home_layer_budget = home_budget - fixed_here;
@@ -56552,13 +56789,15 @@ static int engine_compute_cuda_ep_placement(
             take++;
         }
         if (take == 0 || (stage == n_stages - 1 && take != max_take)) {
-            fprintf(stderr,
-                    "ds4: CUDA EP cannot fit balanced stage %d in pair "
-                    "budgets %.2f/%.2f GiB (%d layers remain)\n",
-                    stage,
-                    (double)home_budget / 1073741824.0,
-                    (double)partner_budget / 1073741824.0,
-                    layers_left);
+            if (!quiet) {
+                fprintf(stderr,
+                        "ds4: GPU EP cannot fit balanced stage %d in pair "
+                        "budgets %.2f/%.2f GiB (%d layers remain)\n",
+                        stage,
+                        (double)home_budget / 1073741824.0,
+                        (double)partner_budget / 1073741824.0,
+                        layers_left);
+            }
             return -1;
         }
         for (int i = 0; i < take; i++) placement[next_entry + i] = stage;
@@ -56623,6 +56862,28 @@ static int engine_classify_multi_tier(ds4_engine *e, const ds4_gpu_config *cfg) 
         e->gpu_cfg.vram_bytes[d] -= per_tier_overhead;
     }
 
+    const bool cuda_tp_ep = engine_cuda_tp_ep_requested(e);
+#ifdef DS4_ROCM_BUILD
+    if (cuda_tp_ep) {
+        /* ROCm deliberately does not fall back to CUDA's permanent fixed-ID
+         * expert halves.  Select the backing store explicitly instead of
+         * silently forcing RAM or artificially rejecting SSD.  Both sources
+         * use the same tested three-selected-positions-per-card execution
+         * path; only cache-miss population differs. */
+        if (!e->cpu_moe_offload && !e->ssd_streaming) {
+            fprintf(stderr,
+                    "ds4: ROCm routed-MoE tensor parallelism requires an "
+                    "explicit expert source: pass --cpu-moe-offload for "
+                    "locked RAM or --ssd-streaming for file-backed staging\n");
+            return -1;
+        }
+        fprintf(stderr,
+                "ds4: ROCm tensor parallelism using %s expert residency "
+                "with per-GPU top-k staging\n",
+                e->ssd_streaming ? "SSD-backed" : "locked CPU-RAM");
+    }
+#endif
+
     size_t entry_bytes[DS4_MAX_LAYER + 2];
     if (engine_compute_entry_bytes(e, entry_bytes) != 0) return -1;
 
@@ -56639,15 +56900,22 @@ static int engine_classify_multi_tier(ds4_engine *e, const ds4_gpu_config *cfg) 
         pcfg.gpu_budget_bytes[d] = budget > reserve ? budget - reserve : 0;
     }
 
-    const bool cuda_tp_ep = engine_cuda_tp_ep_requested(e);
-    if (cuda_tp_ep && engine_reserve_cuda_ep_output_shards(e, &pcfg) != 0) {
-        return -1;
+    ds4_layer_pack_config placement_cfg = pcfg;
+    int placement_rc = 0;
+    if (cuda_tp_ep) {
+        if (engine_reserve_cuda_ep_output_shards(
+                    e, &placement_cfg, false) != 0) {
+            placement_rc = -1;
+        } else {
+            placement_rc = engine_compute_cuda_ep_placement(
+                    entry_bytes, DS4_N_LAYER + 2, &placement_cfg,
+                    e->placement, false);
+        }
+    } else {
+        placement_rc = ds4_compute_layer_placement(
+                entry_bytes, DS4_N_LAYER + 2, &placement_cfg,
+                e->placement);
     }
-    const int placement_rc = cuda_tp_ep
-        ? engine_compute_cuda_ep_placement(entry_bytes, DS4_N_LAYER + 2,
-                                           &pcfg, e->placement)
-        : ds4_compute_layer_placement(entry_bytes, DS4_N_LAYER + 2, &pcfg,
-                                      e->placement);
     if (placement_rc != 0) {
         return -1;
     }
@@ -56664,8 +56932,199 @@ static int engine_classify_multi_tier(ds4_engine *e, const ds4_gpu_config *cfg) 
             if (e->placement[i] == DS4_LAYER_PACK_CPU) { multi_tier = 1; break; }
         }
     }
+    /* A two-GPU TP pair can legitimately place every logical layer on the
+     * home tier: the partner still owns duplicated dense weights and/or the
+     * dynamic expert cache.  Keep it on the multi-tier initialization and
+     * execution path even when the placement entries are numerically equal. */
+    if (engine_cuda_tp_decode_requested(e)) multi_tier = 1;
     e->multi_tier = multi_tier;
     return 0;
+}
+
+/* Convert the user-facing local-TP SSD cache request into the total budget
+ * consumed by the ROCm dynamic-MoE backend on one tier.  A byte request is a
+ * cap and may shrink after the engine's graph/KV/allocator safety reserves.
+ * A plain expert count is different: it is an exact persistent-slot request,
+ * so add the backend transient reserve and either honor it in full or fail. */
+static bool engine_dynamic_moe_cache_budget_for_tier(
+        uint64_t  available_after_reserves,
+        uint64_t  byte_cap,
+        uint32_t  exact_experts,
+        uint64_t  expert_bytes,
+        uint64_t *budget_out,
+        uint64_t *exact_required_out) {
+    if (!budget_out) return false;
+    *budget_out = 0;
+    if (exact_required_out) *exact_required_out = 0;
+
+    if (byte_cap == 0 && exact_experts != 0) {
+        const uint64_t transient = DS4_GPU_MOE_TRANSIENT_RESERVE_BYTES;
+        if (expert_bytes == 0 ||
+            exact_experts > (UINT64_MAX - transient) / expert_bytes) {
+            if (exact_required_out) *exact_required_out = UINT64_MAX;
+            return false;
+        }
+        const uint64_t required = transient +
+            (uint64_t)exact_experts * expert_bytes;
+        if (exact_required_out) *exact_required_out = required;
+        if (required > available_after_reserves) return false;
+        *budget_out = required;
+        return true;
+    }
+
+    uint64_t budget = available_after_reserves;
+    if (byte_cap != 0 && budget > byte_cap) budget = byte_cap;
+    const uint64_t granule = 64ull * 1024ull * 1024ull;
+    *budget_out = (budget / granule) * granule;
+    return true;
+}
+
+/* Upper-half local-TP tiers execute routed experts through the native packed
+ * weight kernels.  Their duplicated dense weights are likewise consumed by
+ * the TP slice kernels, not by the optional expanded Q8->F16 cache.  Keep the
+ * policy separate from the partition arithmetic so an explicit diagnostic
+ * rollback can restore the old symmetric reservation without affecting
+ * single-GPU/invalid configurations. */
+static bool engine_dynamic_moe_tp_tier_retains_q8(
+        int  n_gpus,
+        int  tier,
+        bool retain_partner_q8) {
+    if (n_gpus < 2 || (n_gpus & 1) != 0 || tier < 0 || tier >= n_gpus) {
+        return true;
+    }
+    return retain_partner_q8 || tier < n_gpus / 2;
+}
+
+/* An explicit SSD cache size/count is a contract, not an automatic pool that
+ * can grow when the partner tier skips its usual Q8 allowance.  Preserve that
+ * contract and leave any genuine post-cap surplus available to Q8; reclaim the
+ * partner allowance only when expert-cache sizing itself is automatic. */
+static bool engine_dynamic_moe_tp_tier_retains_q8_for_contract(
+        int      n_gpus,
+        int      tier,
+        bool     retain_partner_q8,
+        uint64_t byte_cap,
+        uint32_t exact_experts) {
+    return byte_cap != 0 || exact_experts != 0 ||
+           engine_dynamic_moe_tp_tier_retains_q8(
+                   n_gpus, tier, retain_partner_q8);
+}
+
+/* Partition one post-graph/KV/allocator pool between the promised dynamic
+ * expert allocation and optional Q8->F16 acceleration.  Exact expert counts
+ * always win; byte caps keep their requested expert budget and give Q8 only
+ * genuine surplus; automatic sizing retains a benchmark-tuned Q8 allowance
+ * without dropping below the minimum useful expert working set. */
+static bool engine_dynamic_moe_partition_budget_for_tier_policy(
+        uint64_t  available_after_fixed_reserves,
+        uint64_t  byte_cap,
+        uint32_t  exact_experts,
+        uint64_t  expert_bytes,
+        uint64_t  minimum_expert_budget,
+        bool      retain_q8_cache,
+        uint64_t *expert_budget_out,
+        uint64_t *q8_f16_budget_out,
+        uint64_t *exact_required_out) {
+    if (!expert_budget_out || !q8_f16_budget_out) return false;
+    *expert_budget_out = 0;
+    *q8_f16_budget_out = 0;
+
+    uint64_t expert_budget = 0;
+    if (byte_cap == 0 && exact_experts != 0) {
+        if (!engine_dynamic_moe_cache_budget_for_tier(
+                    available_after_fixed_reserves, byte_cap, exact_experts,
+                    expert_bytes, &expert_budget, exact_required_out)) {
+            return false;
+        }
+    } else if (byte_cap != 0) {
+        if (!engine_dynamic_moe_cache_budget_for_tier(
+                    available_after_fixed_reserves, byte_cap, 0,
+                    expert_bytes, &expert_budget, exact_required_out)) {
+            return false;
+        }
+    } else {
+        uint64_t q8_allowance = 0;
+        if (retain_q8_cache &&
+            available_after_fixed_reserves > minimum_expert_budget) {
+            q8_allowance = available_after_fixed_reserves -
+                           minimum_expert_budget;
+            if (q8_allowance > DS4_GPU_MOE_Q8_F16_CACHE_RESERVE_BYTES) {
+                q8_allowance =
+                    DS4_GPU_MOE_Q8_F16_CACHE_RESERVE_BYTES;
+            }
+        }
+        if (!engine_dynamic_moe_cache_budget_for_tier(
+                    available_after_fixed_reserves - q8_allowance,
+                    0, 0, expert_bytes, &expert_budget,
+                    exact_required_out)) {
+            return false;
+        }
+        /* Granule rounding can move the expert side just below its minimum.
+         * Give that tail back from Q8 rather than rejecting an otherwise
+         * viable automatic plan. */
+        if (expert_budget < minimum_expert_budget && q8_allowance != 0) {
+            const uint64_t needed = minimum_expert_budget - expert_budget;
+            q8_allowance = q8_allowance > needed ? q8_allowance - needed : 0;
+            if (!engine_dynamic_moe_cache_budget_for_tier(
+                        available_after_fixed_reserves - q8_allowance,
+                        0, 0, expert_bytes, &expert_budget,
+                        exact_required_out)) {
+                return false;
+            }
+        }
+    }
+
+    uint64_t q8_budget = 0;
+    if (retain_q8_cache) {
+        const uint64_t surplus =
+            available_after_fixed_reserves > expert_budget
+                ? available_after_fixed_reserves - expert_budget : 0;
+        q8_budget = surplus;
+        if (q8_budget > DS4_GPU_MOE_Q8_F16_CACHE_RESERVE_BYTES) {
+            q8_budget = DS4_GPU_MOE_Q8_F16_CACHE_RESERVE_BYTES;
+        }
+    }
+    *expert_budget_out = expert_budget;
+    *q8_f16_budget_out = q8_budget;
+    return true;
+}
+
+static DS4_MAYBE_UNUSED bool engine_dynamic_moe_partition_budget_for_tier(
+        uint64_t  available_after_fixed_reserves,
+        uint64_t  byte_cap,
+        uint32_t  exact_experts,
+        uint64_t  expert_bytes,
+        uint64_t  minimum_expert_budget,
+        uint64_t *expert_budget_out,
+        uint64_t *q8_f16_budget_out,
+        uint64_t *exact_required_out) {
+    return engine_dynamic_moe_partition_budget_for_tier_policy(
+            available_after_fixed_reserves, byte_cap, exact_experts,
+            expert_bytes, minimum_expert_budget, true,
+            expert_budget_out, q8_f16_budget_out, exact_required_out);
+}
+
+static uint64_t engine_dynamic_moe_available_after_reserves(
+        uint64_t physical_free,
+        uint64_t configured_budget,
+        uint64_t accounted_used,
+        uint64_t future_reserve) {
+    const uint64_t configured_remaining =
+        configured_budget > accounted_used
+            ? configured_budget - accounted_used : 0;
+    const uint64_t bounded_free = physical_free < configured_remaining
+        ? physical_free : configured_remaining;
+    return bounded_free > future_reserve
+        ? bounded_free - future_reserve : 0;
+}
+
+typedef int (*engine_model_fd_map_binder)(int fd, const void *model_map);
+
+static int engine_bind_model_file_for_map(
+        int                        fd,
+        const void                *model_map,
+        engine_model_fd_map_binder bind) {
+    return bind ? bind(fd, model_map) : 0;
 }
 
 #ifndef DS4_NO_GPU
@@ -56709,9 +57168,10 @@ static int engine_append_device_cache_range(
                                            t->abs_offset, t->bytes);
 }
 
-/* Install per-device selective caches for GPU-placed tensors. Skips any
- * tensor whose entry is placed on CPU — that case must be rejected at a
- * higher level for this PR (execution wiring not yet shipped). */
+/* Install per-device selective caches for GPU-placed tensors. Whole entries
+ * assigned to CPU are rejected by the placement layer; routed tensors in
+ * CPU-MoE mode are deliberately omitted here and registered with the host
+ * expert store after the non-routed caches are installed. */
 static int engine_install_per_device_caches(ds4_engine *e) {
     /* Prereq: register the host model map so ds4_gpu_device_cache_tensors
      * can resolve g_model_host_base. We use the no-copy variant so
@@ -56727,6 +57187,8 @@ static int engine_install_per_device_caches(ds4_engine *e) {
     int rc = -1;
     const bool cuda_tp_decode = engine_cuda_tp_decode_requested(e);
     const bool cuda_tp_ep = engine_cuda_tp_ep_requested(e);
+    const bool dynamic_moe_source =
+        engine_dynamic_moe_source_requested(e);
     const int tp_half = cuda_tp_decode ? e->gpu_cfg.n_gpus / 2 : 0;
     const bool cuda_tp_output =
         cuda_tp_decode && metal_graph_cuda_tp_output_requested();
@@ -56740,22 +57202,30 @@ static int engine_install_per_device_caches(ds4_engine *e) {
         : 0;
     if (cuda_tp_ep && !metal_graph_cuda_tp_moe_requested()) {
         fprintf(stderr,
-                "ds4: CUDA tensor parallelism requires routed MoE TP, but it is disabled\n");
+                "ds4: GPU tensor parallelism requires routed MoE TP, but it is disabled\n");
         goto cleanup;
     }
-    if (cuda_tp_ep && !metal_graph_cuda_tp_prefill_ffn_requested()) {
+    if (cuda_tp_ep && !dynamic_moe_source &&
+        !metal_graph_cuda_tp_prefill_ffn_requested()) {
         fprintf(stderr,
-                "ds4: CUDA tensor parallelism requires owned routed-MoE prefill, but it is disabled\n");
+                "ds4: GPU tensor parallelism requires routed-MoE prefill, but it is disabled\n");
         goto cleanup;
     }
-    if (cuda_tp_ep) {
+    if (dynamic_moe_source) {
         fprintf(stderr,
-                "ds4: CUDA decode TP half-resident routed experts enabled "
+                "ds4: GPU tensor parallelism keeps routed experts in %s; "
+                "dense layer weights remain replicated and top-k experts are "
+                "staged independently on each GPU\n",
+                engine_ssd_tp_moe_source_requested(e)
+                    ? "the SSD-backed source" : "locked CPU RAM");
+    } else if (cuda_tp_ep) {
+        fprintf(stderr,
+                "ds4: GPU decode TP half-resident routed experts enabled "
                 "([0,%u) home, [%u,%u) partner); other layer tensors remain replicated\n",
                 DS4_N_EXPERT / 2u, DS4_N_EXPERT / 2u, DS4_N_EXPERT);
     } else if (cuda_tp_decode) {
         fprintf(stderr,
-                "ds4: CUDA decode TP cache duplication enabled for layer tensors "
+                "ds4: GPU decode TP cache duplication enabled for layer tensors "
                 "(tier N -> tier N+%d)\n",
                 tp_half);
     }
@@ -56769,8 +57239,8 @@ static int engine_install_per_device_caches(ds4_engine *e) {
         }
         fprintf(stderr,
                 cuda_tp_ep
-                    ? "ds4: CUDA output TP stores one vocabulary shard per tier (%u ways)\n"
-                    : "ds4: CUDA output TP cache duplication enabled for output head (%u ways)\n",
+                    ? "ds4: GPU output TP stores one vocabulary shard per tier (%u ways)\n"
+                    : "ds4: GPU output TP cache duplication enabled for output head (%u ways)\n",
                 output_tp_ways);
     }
     for (uint64_t i = 0; i < e->model.n_tensors; i++) {
@@ -56778,6 +57248,12 @@ static int engine_install_per_device_caches(ds4_engine *e) {
         if (t->bytes == 0) continue;
         int entry = tensor_to_entry(t, DS4_N_LAYER);
         if (entry < 0 || entry >= e->n_placement_entries) entry = 0;
+        if (engine_tensor_is_dynamic_moe_sourced(e, t, entry)) {
+            /* Registration/finalization below owns these source ranges.
+             * Never install a permanent routed tensor (nor a fixed half) in
+             * a per-device selective cache when a dynamic source is active. */
+            continue;
+        }
         int logical_tier = e->placement[entry];
         if (logical_tier == DS4_LAYER_PACK_CPU) continue;        /* CPU spill: skip here. */
         if (logical_tier < 0 || logical_tier >= e->gpu_cfg.n_gpus) {
@@ -56797,7 +57273,7 @@ static int engine_install_per_device_caches(ds4_engine *e) {
                         e, logical_tier, tier, &shard_offset, &shard_bytes);
                 if (shard < 0) {
                     fprintf(stderr,
-                            "ds4: invalid CUDA output TP shard for tier %d\n",
+                        "ds4: invalid GPU output TP shard for tier %d\n",
                             tier);
                     goto cleanup;
                 }
@@ -56826,7 +57302,7 @@ static int engine_install_per_device_caches(ds4_engine *e) {
         if (cuda_tp_decode && entry >= 1 && entry <= (int)DS4_N_LAYER) {
             if (logical_tier >= tp_half) {
                 fprintf(stderr,
-                        "ds4: CUDA tensor parallelism only supports layer homes in "
+                        "ds4: GPU tensor parallelism only supports layer homes in "
                         "lower-half tiers; tensor %.*s is on tier %d\n",
                         (int)t->name.len, t->name.ptr ? t->name.ptr : "",
                         logical_tier);
@@ -56872,13 +57348,13 @@ static int engine_install_per_device_caches(ds4_engine *e) {
         uint64_t cache_bytes = 0;
         for (int i = 0; i < per_dev_n[d]; i++) {
             if (cache_bytes > UINT64_MAX - per_dev_ranges[d][i].bytes) {
-                fprintf(stderr, "ds4: CUDA cache byte accounting overflow\n");
+                fprintf(stderr, "ds4: GPU cache byte accounting overflow\n");
                 goto cleanup;
             }
             cache_bytes += per_dev_ranges[d][i].bytes;
         }
         fprintf(stderr,
-                "ds4: CUDA tier %d (device %d) selective weights: %.2f GiB in %d ranges\n",
+                "ds4: GPU tier %d (device %d) selective weights: %.2f GiB in %d ranges\n",
                 d, physical_device,
                 (double)cache_bytes / 1073741824.0,
                 per_dev_n[d]);
@@ -56892,6 +57368,7 @@ static int engine_install_per_device_caches(ds4_engine *e) {
                     d, physical_device, per_dev_n[d], cache_rc);
             goto cleanup;
         }
+        e->resident_weight_bytes[d] = cache_bytes;
     }
     rc = 0;
 
@@ -56952,14 +57429,11 @@ static void engine_print_layout(const ds4_engine *e) {
 /* Install GPU-side placement state.
  *
  * Ordering:
- *   1. Print layout FIRST so it is always visible to the operator,
- *      even if subsequent steps fail.
- *   2. Detect any CPU-spill placement; this PR refuses to open
- *      multi-tier engines with CPU spill because the execution-side
- *      wiring (CPU↔GPU boundary materialization) lands in the
- *      follow-up multi-GPU execution task.
- *   3. Register host model map and install per-device selective
- *      caches.
+ *   1. Print the layout before any allocation failure.
+ *   2. Reject whole non-routed entries assigned to CPU: CPU MoE offload is a
+ *      separate routed-weight residency mode and never executes layers on CPU.
+ *   3. Install per-device non-routed caches, then initialize the host-resident
+ *      routed-expert arena and selected-expert GPU caches when requested.
  *
  * Returns 0 on success. */
 /* Install the DSpark support model's tensors on one executor tier: the
@@ -57125,6 +57599,285 @@ static int engine_install_dspark_support_cache(ds4_engine *e) {
     return 0;
 }
 
+static uint64_t engine_dynamic_moe_future_kv_bytes(
+        const ds4_engine *e,
+        int               tier) {
+    if (!e || tier < 0 || tier >= e->gpu_cfg.n_gpus) return 0;
+    const int ctx = e->placement_ctx_hint > 0
+        ? e->placement_ctx_hint : 4096;
+    uint64_t total = 0;
+    const bool duplicate_tp_cache =
+        engine_cuda_tp_decode_requested(e) &&
+        metal_graph_cuda_tp_attn_cache_dup_requested();
+    const int half = e->gpu_cfg.n_gpus / 2;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const int home = e->placement[il + 1u];
+        const size_t layer_bytes =
+            engine_per_layer_kv_bytes_planner(il, ctx, e->prefill_chunk);
+        if (home == tier) total = ds4_add_sat_u64(total, layer_bytes);
+        if (duplicate_tp_cache && home >= 0 && home < half &&
+            home + half == tier) {
+            /* The partner duplicates raw/attention cache but not every
+             * indexer state.  Charging the full per-layer planner value is a
+             * deliberate conservative upper bound for this opt-in mode. */
+            total = ds4_add_sat_u64(total, layer_bytes);
+        }
+    }
+    return ds4_mul_sat_u64(total, engine_placement_session_count(e));
+}
+
+static int engine_install_dynamic_moe_source(ds4_engine *e) {
+#ifndef DS4_ROCM_BUILD
+    (void)e;
+    return 0;
+#else
+    if (!e || !engine_dynamic_moe_source_requested(e)) {
+        (void)ds4_gpu_set_moe_expert_source(
+                DS4_GPU_MOE_EXPERT_SOURCE_NONE, NULL, 0);
+        return 0;
+    }
+    if (!engine_cuda_tp_decode_requested(e) || e->gpu_cfg.n_gpus < 2 ||
+        (e->cpu_moe_offload && e->ssd_streaming)) {
+        fprintf(stderr,
+                "ds4: invalid dynamic MoE source configuration "
+                "(paired GPU TP and exactly one of RAM/SSD are required)\n");
+        return -1;
+    }
+
+    const bool source_is_ssd = engine_ssd_tp_moe_source_requested(e);
+    const char *source_name = source_is_ssd ? "SSD" : "CPU-RAM";
+    uint64_t per_expert_bytes = 0;
+    if (!ds4_streaming_routed_expert_bytes(&e->weights,
+                                           &per_expert_bytes)) {
+        fprintf(stderr,
+                "ds4: %s MoE source could not determine routed expert size\n",
+                source_name);
+        return -1;
+    }
+
+    const uint64_t per_tier_selected =
+        ((uint64_t)DS4_N_EXPERT_USED + 1u) / 2u;
+    uint64_t prefill_unique = e->prefill_chunk;
+    if (prefill_unique > UINT64_MAX / per_tier_selected) {
+        prefill_unique = DS4_N_EXPERT;
+    } else {
+        prefill_unique *= per_tier_selected;
+    }
+    if (prefill_unique > DS4_N_EXPERT) prefill_unique = DS4_N_EXPERT;
+    if (prefill_unique < DS4_N_EXPERT_USED) {
+        prefill_unique = DS4_N_EXPERT_USED;
+    }
+    const uint64_t persistent_minimum =
+        ds4_mul_sat_u64(per_expert_bytes, prefill_unique);
+    /* The backend uses this portion for the largest compact gate/up/down
+     * table and selected-ID workspace.  It is separate from future graph/KV
+     * and allocator reserves below. */
+    const uint64_t transient_minimum =
+        DS4_GPU_MOE_TRANSIENT_RESERVE_BYTES;
+    const uint64_t minimum_cache =
+        ds4_add_sat_u64(persistent_minimum, transient_minimum);
+    const uint64_t graph_reserve =
+        engine_dynamic_moe_future_graph_bytes(e);
+    const uint64_t allocator_reserve = ds4_add_sat_u64(
+        (uint64_t)e->gpu_cfg.safety_margin_bytes,
+        512ull * 1024ull * 1024ull);
+    const uint64_t byte_cap = source_is_ssd
+        ? e->ssd_streaming_cache_bytes : 0;
+    const uint32_t exact_experts = source_is_ssd && byte_cap == 0
+        ? e->ssd_streaming_cache_experts : 0;
+    const bool explicit_cache_contract =
+        byte_cap != 0 || exact_experts != 0;
+    const bool retain_partner_q8 = metal_graph_tp_env_flag(
+            "DS4_ROCM_TP_PARTNER_Q8_F16_CACHE", false);
+    if (!retain_partner_q8 && !explicit_cache_contract) {
+        fprintf(stderr,
+                "ds4: ROCm dynamic MoE generation-first policy gives "
+                "upper-half TP partner Q8->F16 allowance to expert slots; "
+                "DS4_ROCM_TP_PARTNER_Q8_F16_CACHE=1 restores the old "
+                "symmetric allowance\n");
+    }
+
+    uint64_t cache_bytes_by_tier[DS4_MAX_GPUS] = {0};
+    uint64_t q8_f16_bytes_by_tier[DS4_MAX_GPUS] = {0};
+    uint64_t smallest_cache = UINT64_MAX;
+    for (int tier = 0; tier < e->gpu_cfg.n_gpus; tier++) {
+        const uint64_t free_bytes = ds4_gpu_tier_free_vram(tier);
+        const uint64_t configured_budget = g_gpu[tier].budget_bytes;
+        const uint64_t accounted_used = g_gpu[tier].used_bytes;
+        const uint64_t kv_reserve =
+            engine_dynamic_moe_future_kv_bytes(e, tier);
+        uint64_t reserve = ds4_add_sat_u64(graph_reserve, kv_reserve);
+        reserve = ds4_add_sat_u64(reserve, allocator_reserve);
+        const uint64_t available =
+            engine_dynamic_moe_available_after_reserves(
+                free_bytes, configured_budget, accounted_used, reserve);
+        uint64_t cache_bytes = 0;
+        uint64_t q8_f16_bytes = 0;
+        uint64_t exact_required = 0;
+        const bool retain_q8_cache =
+            engine_dynamic_moe_tp_tier_retains_q8_for_contract(
+                    e->gpu_cfg.n_gpus, tier, retain_partner_q8,
+                    byte_cap, exact_experts);
+        if (!engine_dynamic_moe_partition_budget_for_tier_policy(
+                    available, byte_cap, exact_experts, per_expert_bytes,
+                    minimum_cache, retain_q8_cache,
+                    &cache_bytes, &q8_f16_bytes,
+                    &exact_required)) {
+            fprintf(stderr,
+                    "ds4: tier %d cannot honor the exact %u-expert SSD cache "
+                    "request: %.2f GiB total (including %.2f GiB transient) "
+                    "is required after safety reserves, but %.2f GiB is "
+                    "available\n",
+                    tier, exact_experts,
+                    (double)exact_required / 1073741824.0,
+                    (double)DS4_GPU_MOE_TRANSIENT_RESERVE_BYTES / 1073741824.0,
+                    (double)available / 1073741824.0);
+            return -1;
+        }
+        if (cache_bytes < minimum_cache) {
+            if (exact_experts != 0) {
+                fprintf(stderr,
+                        "ds4: exact %u-expert SSD cache request is below the "
+                        "%llu persistent slots required per tier for the "
+                        "configured prefill working set\n",
+                        exact_experts,
+                        (unsigned long long)prefill_unique);
+            } else {
+                fprintf(stderr,
+                        "ds4: tier %d %s expert cache needs %.2f GiB after "
+                        "future graph %.2f GiB + KV %.2f GiB + allocator "
+                        "%.2f GiB reserves; only "
+                        "%.2f GiB is available\n",
+                        tier, source_name,
+                        (double)minimum_cache / 1073741824.0,
+                        (double)graph_reserve / 1073741824.0,
+                        (double)kv_reserve / 1073741824.0,
+                        (double)allocator_reserve / 1073741824.0,
+                        (double)cache_bytes / 1073741824.0);
+            }
+            return -1;
+        }
+        cache_bytes_by_tier[tier] = cache_bytes;
+        q8_f16_bytes_by_tier[tier] = q8_f16_bytes;
+        e->moe_cache_bytes_by_tier[tier] = cache_bytes;
+        if (cache_bytes < smallest_cache) smallest_cache = cache_bytes;
+        fprintf(stderr,
+                "ds4: tier %d/device %d dynamic MoE VRAM: physical free "
+                "%.2f GiB, configured remaining %.2f GiB, "
+                "reserve graph %.2f + KV %.2f + allocator %.2f GiB; "
+                "%s expert workspace/cache %.2f GiB + Q8 acceleration "
+                "cap %.2f GiB\n",
+                tier, g_gpu[tier].device_id,
+                (double)free_bytes / 1073741824.0,
+                (double)(configured_budget > accounted_used
+                    ? configured_budget - accounted_used : 0) /
+                    1073741824.0,
+                (double)graph_reserve / 1073741824.0,
+                (double)kv_reserve / 1073741824.0,
+                (double)allocator_reserve / 1073741824.0,
+                source_name,
+                (double)cache_bytes / 1073741824.0,
+                (double)q8_f16_bytes / 1073741824.0);
+    }
+    e->cpu_moe_cache_bytes_per_tier = smallest_cache;
+    const ds4_gpu_moe_expert_source source = source_is_ssd
+        ? DS4_GPU_MOE_EXPERT_SOURCE_SSD
+        : DS4_GPU_MOE_EXPERT_SOURCE_RAM;
+    if (!ds4_gpu_set_moe_expert_source(
+                source, cache_bytes_by_tier,
+                (uint32_t)e->gpu_cfg.n_gpus)) {
+        fprintf(stderr, "ds4: failed to configure %s MoE source\n",
+                source_name);
+        return -1;
+    }
+    if (!ds4_gpu_set_moe_q8_f16_cache_limits(
+                q8_f16_bytes_by_tier,
+                (uint32_t)e->gpu_cfg.n_gpus)) {
+        fprintf(stderr,
+                "ds4: failed to configure disjoint per-tier Q8 acceleration "
+                "budgets for the %s MoE source\n",
+                source_name);
+        (void)ds4_gpu_set_moe_expert_source(
+                DS4_GPU_MOE_EXPERT_SOURCE_NONE, NULL, 0);
+        return -1;
+    }
+
+    uint32_t routed_layers = 0;
+    uint64_t routed_expert_bytes = 0;
+    for (uint32_t il = 0; il < DS4_N_LAYER; il++) {
+        const ds4_layer_weights *layer = &e->weights.layer[il];
+        if (!layer->ffn_gate_exps && !layer->ffn_up_exps &&
+            !layer->ffn_down_exps) {
+            continue;
+        }
+        uint64_t gate_expert_bytes = 0;
+        uint64_t down_expert_bytes = 0;
+        if (!layer->ffn_gate_exps || !layer->ffn_up_exps ||
+            !layer->ffn_down_exps ||
+            !streaming_layer_gate_down_expert_bytes(
+                    layer, &gate_expert_bytes, &down_expert_bytes)) {
+            fprintf(stderr,
+                    "ds4: layer %u has an incomplete routed-expert table; "
+                    "cannot enable the %s source\n",
+                    il, source_name);
+            (void)ds4_gpu_set_moe_expert_source(
+                    DS4_GPU_MOE_EXPERT_SOURCE_NONE, NULL, 0);
+            return -1;
+        }
+        const ds4_gpu_stream_expert_table table =
+            graph_stream_expert_table_make(&e->model, layer, il,
+                                           gate_expert_bytes,
+                                           down_expert_bytes);
+        if (!ds4_gpu_moe_expert_source_register_table(&table)) {
+            fprintf(stderr,
+                    "ds4: failed to register %s routed experts for layer %u\n",
+                    source_name, il);
+            (void)ds4_gpu_set_moe_expert_source(
+                    DS4_GPU_MOE_EXPERT_SOURCE_NONE, NULL, 0);
+            return -1;
+        }
+        const uint64_t layer_bytes = ds4_add_sat_u64(
+            ds4_add_sat_u64(layer->ffn_gate_exps->bytes,
+                            layer->ffn_up_exps->bytes),
+            layer->ffn_down_exps->bytes);
+        routed_expert_bytes = ds4_add_sat_u64(routed_expert_bytes,
+                                              layer_bytes);
+        routed_layers++;
+    }
+    if (routed_layers == 0) {
+        fprintf(stderr, "ds4: %s MoE source found no routed expert layers\n",
+                source_name);
+        (void)ds4_gpu_set_moe_expert_source(
+                DS4_GPU_MOE_EXPERT_SOURCE_NONE, NULL, 0);
+        return -1;
+    }
+
+    fprintf(stderr,
+            source_is_ssd
+                ? "ds4: finalizing %u routed layers (%.2f GiB) as an "
+                  "SSD-backed expert source; cache misses use per-tier "
+                  "pinned staging and GPU compute\n"
+                : "ds4: finalizing %u routed layers into %.2f GiB of "
+                  "prefaulted CPU RAM; cache misses use per-tier pinned "
+                  "staging and GPU compute\n",
+            routed_layers,
+            (double)routed_expert_bytes / 1073741824.0);
+    if (!ds4_gpu_moe_expert_source_finalize()) {
+        fprintf(stderr,
+                "ds4: %s routed-expert finalization failed; no implicit "
+                "fallback will be used\n",
+                source_name);
+        (void)ds4_gpu_set_moe_expert_source(
+                DS4_GPU_MOE_EXPERT_SOURCE_NONE, NULL, 0);
+        return -1;
+    }
+    fprintf(stderr,
+            "ds4: %s routed-expert source ready for per-GPU top-k staging\n",
+            source_name);
+    return 0;
+#endif
+}
+
 static int engine_install_gpu_placement(ds4_engine *e) {
     if (!e->multi_tier) return 0;
 
@@ -57136,12 +57889,15 @@ static int engine_install_gpu_placement(ds4_engine *e) {
     }
     if (has_cpu_spill) {
         fprintf(stderr,
-            "ds4: CPU-spill placement detected; CPU-tier execution wiring lands in\n"
-            "ds4: cpu-spill execution (follow-up) (CPU-spill execution). Aborting engine creation.\n");
+            "ds4: non-routed model/runtime placement spills to CPU; "
+            "--cpu-moe-offload separates routed expert storage only.\n"
+            "ds4: Raise --gpu-vram budgets or lower the requested context. "
+            "Aborting engine creation.\n");
         return -1;
     }
 
     if (engine_install_per_device_caches(e) != 0) return -1;
+    if (engine_install_dynamic_moe_source(e) != 0) return -1;
     return 0;
 }
 #endif /* !DS4_NO_GPU */
@@ -57158,6 +57914,70 @@ int ds4_test_tensor_to_entry(const char *name, int name_len) {
     fake.name.ptr = name;
     fake.name.len = (uint64_t)(name_len > 0 ? name_len : 0);
     return tensor_to_entry(&fake, DS4_N_LAYER);
+}
+
+int ds4_test_dynamic_moe_cache_budget_for_tier(
+        uint64_t  available_after_reserves,
+        uint64_t  byte_cap,
+        uint32_t  exact_experts,
+        uint64_t  expert_bytes,
+        uint64_t *budget_out,
+        uint64_t *exact_required_out) {
+    return engine_dynamic_moe_cache_budget_for_tier(
+            available_after_reserves, byte_cap, exact_experts, expert_bytes,
+            budget_out, exact_required_out) ? 0 : -1;
+}
+
+int ds4_test_dynamic_moe_partition_budget_for_tier(
+        uint64_t  available_after_fixed_reserves,
+        uint64_t  byte_cap,
+        uint32_t  exact_experts,
+        uint64_t  expert_bytes,
+        uint64_t  minimum_expert_budget,
+        uint64_t *expert_budget_out,
+        uint64_t *q8_f16_budget_out,
+        uint64_t *exact_required_out) {
+    return engine_dynamic_moe_partition_budget_for_tier(
+            available_after_fixed_reserves, byte_cap, exact_experts,
+            expert_bytes, minimum_expert_budget, expert_budget_out,
+            q8_f16_budget_out, exact_required_out) ? 0 : -1;
+}
+
+int ds4_test_dynamic_moe_partition_budget_for_tier_policy(
+        uint64_t  available_after_fixed_reserves,
+        uint64_t  byte_cap,
+        uint32_t  exact_experts,
+        uint64_t  expert_bytes,
+        uint64_t  minimum_expert_budget,
+        bool      retain_q8_cache,
+        uint64_t *expert_budget_out,
+        uint64_t *q8_f16_budget_out,
+        uint64_t *exact_required_out) {
+    return engine_dynamic_moe_partition_budget_for_tier_policy(
+            available_after_fixed_reserves, byte_cap, exact_experts,
+            expert_bytes, minimum_expert_budget, retain_q8_cache,
+            expert_budget_out, q8_f16_budget_out,
+            exact_required_out) ? 0 : -1;
+}
+
+int ds4_test_dynamic_moe_tp_tier_retains_q8(
+        int n_gpus, int tier, bool retain_partner_q8) {
+    return engine_dynamic_moe_tp_tier_retains_q8(
+            n_gpus, tier, retain_partner_q8) ? 1 : 0;
+}
+
+int ds4_test_dynamic_moe_tp_tier_retains_q8_for_contract(
+        int n_gpus, int tier, bool retain_partner_q8,
+        uint64_t byte_cap, uint32_t exact_experts) {
+    return engine_dynamic_moe_tp_tier_retains_q8_for_contract(
+            n_gpus, tier, retain_partner_q8,
+            byte_cap, exact_experts) ? 1 : 0;
+}
+
+int ds4_test_bind_model_file_for_map(
+        int fd, const void *model_map,
+        int (*bind)(int fd, const void *model_map)) {
+    return engine_bind_model_file_for_map(fd, model_map, bind);
 }
 
 static int ds4_test_make_engine(
@@ -57187,11 +58007,19 @@ static int ds4_test_make_engine(
             eng->weights.output = &eng->model.tensors[i];
         } else if (tensors[i].name) {
             int il = -1;
-            char suffix = '\0';
-            if (sscanf(tensors[i].name,
-                       "blk.%d.ffn_gate_exps.weight%c", &il, &suffix) == 1 &&
+            char field[64] = {0};
+            if (sscanf(tensors[i].name, "blk.%d.%63s", &il, field) == 2 &&
                 il >= 0 && il < (int)DS4_N_LAYER) {
-                eng->weights.layer[il].ffn_gate_exps = &eng->model.tensors[i];
+                if (!strcmp(field, "ffn_gate_exps.weight")) {
+                    eng->weights.layer[il].ffn_gate_exps =
+                        &eng->model.tensors[i];
+                } else if (!strcmp(field, "ffn_up_exps.weight")) {
+                    eng->weights.layer[il].ffn_up_exps =
+                        &eng->model.tensors[i];
+                } else if (!strcmp(field, "ffn_down_exps.weight")) {
+                    eng->weights.layer[il].ffn_down_exps =
+                        &eng->model.tensors[i];
+                }
             }
         }
     }
@@ -57204,6 +58032,8 @@ static int ds4_test_classify_multi_tier_impl(
         const ds4_gpu_config *cfg,
         int placement_ctx_hint,
         bool cuda_tensor_parallel,
+        bool cpu_moe_offload,
+        bool ssd_streaming,
         int placement_out[DS4_MAX_LAYER + 2],
         int *out_multi_tier,
         int *out_n_entries) {
@@ -57213,6 +58043,9 @@ static int ds4_test_classify_multi_tier_impl(
         return -1;
     }
     eng.cuda_tensor_parallel = cuda_tensor_parallel;
+    eng.cpu_moe_offload = cpu_moe_offload;
+    eng.cpu_moe_offload_explicit = cpu_moe_offload;
+    eng.ssd_streaming = ssd_streaming;
     eng.prefill_chunk =
         ds4_effective_prefill_chunk(cuda_tensor_parallel, 0);
     const int rc = engine_classify_multi_tier(&eng, cfg);
@@ -57237,7 +58070,7 @@ int ds4_test_classify_multi_tier(
         int *out_multi_tier,
         int *out_n_entries) {
     return ds4_test_classify_multi_tier_impl(
-            tensors, n_tensors, cfg, 0, false, placement_out,
+            tensors, n_tensors, cfg, 0, false, false, false, placement_out,
             out_multi_tier, out_n_entries);
 }
 
@@ -57250,7 +58083,8 @@ int ds4_test_classify_multi_tier_with_ctx(
         int *out_multi_tier,
         int *out_n_entries) {
     return ds4_test_classify_multi_tier_impl(
-            tensors, n_tensors, cfg, placement_ctx_hint, false, placement_out,
+            tensors, n_tensors, cfg, placement_ctx_hint, false, false, false,
+            placement_out,
             out_multi_tier, out_n_entries);
 }
 
@@ -57263,8 +58097,35 @@ int ds4_test_classify_multi_tier_with_ctx_cuda_tp(
         int *out_multi_tier,
         int *out_n_entries) {
     return ds4_test_classify_multi_tier_impl(
-            tensors, n_tensors, cfg, placement_ctx_hint, true, placement_out,
+            tensors, n_tensors, cfg, placement_ctx_hint, true, false, false,
+            placement_out,
             out_multi_tier, out_n_entries);
+}
+
+int ds4_test_classify_multi_tier_with_ctx_gpu_tp_cpu_moe(
+        const ds4_test_fake_tensor *tensors,
+        int n_tensors,
+        const ds4_gpu_config *cfg,
+        int placement_ctx_hint,
+        int placement_out[DS4_MAX_LAYER + 2],
+        int *out_multi_tier,
+        int *out_n_entries) {
+    return ds4_test_classify_multi_tier_impl(
+            tensors, n_tensors, cfg, placement_ctx_hint, true, true, false,
+            placement_out, out_multi_tier, out_n_entries);
+}
+
+int ds4_test_classify_multi_tier_with_ctx_gpu_tp_ssd(
+        const ds4_test_fake_tensor *tensors,
+        int n_tensors,
+        const ds4_gpu_config *cfg,
+        int placement_ctx_hint,
+        int placement_out[DS4_MAX_LAYER + 2],
+        int *out_multi_tier,
+        int *out_n_entries) {
+    return ds4_test_classify_multi_tier_impl(
+            tensors, n_tensors, cfg, placement_ctx_hint, true, false, true,
+            placement_out, out_multi_tier, out_n_entries);
 }
 
 void ds4_test_seed_compress_ratios(void) {
@@ -57307,6 +58168,43 @@ size_t ds4_test_per_tier_graph_overhead_bytes(int placement_ctx_hint) {
             placement_ctx_hint, 0);
 }
 
+uint64_t ds4_test_dynamic_moe_graph_reserve_bytes(
+        int       placement_ctx_hint,
+        uint32_t  prefill_chunk,
+        int       placement_session_count_hint,
+        bool      share_session_prefill_workspace,
+        size_t   *one_session_out,
+        size_t   *shared_prefill_out) {
+    const ds4_shape saved_shape = g_ds4_shape;
+    g_ds4_shape = DS4_SHAPE_FLASH;
+    ds4_engine eng;
+    memset(&eng, 0, sizeof(eng));
+    eng.model.fd = -1;
+    eng.placement_ctx_hint = placement_ctx_hint;
+    eng.prefill_chunk = prefill_chunk;
+    eng.placement_session_count_hint = placement_session_count_hint;
+    eng.share_session_prefill_workspace = share_session_prefill_workspace;
+    eng.cuda_tensor_parallel = true;
+    eng.gpu_cfg.n_gpus = 2;
+    const size_t one = engine_per_tier_graph_overhead_bytes(&eng);
+    const size_t shared =
+        engine_per_tier_shared_prefill_workspace_bytes(&eng);
+    const uint64_t reserve = engine_dynamic_moe_future_graph_bytes(&eng);
+    if (one_session_out) *one_session_out = one;
+    if (shared_prefill_out) *shared_prefill_out = shared;
+    g_ds4_shape = saved_shape;
+    return reserve;
+}
+
+uint64_t ds4_test_dynamic_moe_available_after_reserves(
+        uint64_t physical_free,
+        uint64_t configured_budget,
+        uint64_t accounted_used,
+        uint64_t future_reserve) {
+    return engine_dynamic_moe_available_after_reserves(
+        physical_free, configured_budget, accounted_used, future_reserve);
+}
+
 size_t ds4_test_compute_entry_bytes_sum_with_prefill(
         const ds4_test_fake_tensor *tensors,
         int n_tensors,
@@ -57335,6 +58233,49 @@ size_t ds4_test_compute_entry_bytes_sum(
         int placement_ctx_hint) {
     return ds4_test_compute_entry_bytes_sum_with_prefill(
             tensors, n_tensors, placement_ctx_hint, 0);
+}
+
+size_t ds4_test_compute_entry_bytes_sum_gpu_tp(
+        const ds4_test_fake_tensor *tensors,
+        int n_tensors,
+        int placement_ctx_hint,
+        bool cpu_moe_offload) {
+    ds4_engine eng;
+    if (ds4_test_make_engine(&eng, tensors, n_tensors,
+                             placement_ctx_hint) != 0) {
+        return 0;
+    }
+    eng.cuda_tensor_parallel = true;
+    eng.cpu_moe_offload = cpu_moe_offload;
+    eng.gpu_cfg.n_gpus = 2;
+    eng.prefill_chunk = ds4_effective_prefill_chunk(true, 0);
+    size_t entry_bytes[DS4_MAX_LAYER + 2];
+    size_t sum = 0;
+    if (engine_compute_entry_bytes(&eng, entry_bytes) == 0) {
+        for (uint32_t i = 0; i < (uint32_t)DS4_N_LAYER + 2u; i++) {
+            sum += entry_bytes[i];
+        }
+    }
+    free(eng.model.tensors);
+    return sum;
+}
+
+int ds4_test_cpu_moe_tensor_is_cached(
+        const ds4_test_fake_tensor *tensors,
+        int n_tensors,
+        int tensor_index) {
+    if (!tensors || tensor_index < 0 || tensor_index >= n_tensors) return -1;
+    ds4_engine eng;
+    if (ds4_test_make_engine(&eng, tensors, n_tensors, 4096) != 0) return -1;
+    eng.cuda_tensor_parallel = true;
+    eng.cpu_moe_offload = true;
+    eng.gpu_cfg.n_gpus = 2;
+    const ds4_tensor *tensor = &eng.model.tensors[tensor_index];
+    const int entry = tensor_to_entry(tensor, DS4_N_LAYER);
+    const int cached = !engine_tensor_is_dynamic_moe_sourced(
+            &eng, tensor, entry);
+    free(eng.model.tensors);
+    return cached;
 }
 
 size_t ds4_test_compute_glm_entry_bytes_sum_with_sessions(
@@ -57407,6 +58348,19 @@ static int ds4_engine_open_internal(ds4_engine **out,
                                      const ds4_engine_options *opt,
                                      const ds4_gpu_config *gpu_cfg) {
     ds4_engine *e = xcalloc(1, sizeof(*e));
+    bool gpu_tensor_parallel =
+        opt->gpu_tensor_parallel || opt->cuda_tensor_parallel;
+#ifdef DS4_ROCM_BUILD
+    const bool auto_gpu_tensor_parallel =
+        !gpu_tensor_parallel &&
+        opt->backend == DS4_BACKEND_CUDA &&
+        opt->distributed.role == DS4_DISTRIBUTED_NONE &&
+        opt->tp.role == DS4_TP_NONE &&
+        gpu_cfg && gpu_cfg->n_gpus >= 2 && (gpu_cfg->n_gpus & 1) == 0;
+    if (auto_gpu_tensor_parallel) {
+        gpu_tensor_parallel = true;
+    }
+#endif
     e->model.fd = -1;
     e->mtp_model.fd = -1;
     e->backend = opt->backend;
@@ -57416,7 +58370,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->dspark = opt->dspark;
     e->dspark_strict = opt->dspark_strict;
     e->dspark_exact_sampling = opt->dspark_exact_sampling;
-    e->cuda_tensor_parallel = opt->cuda_tensor_parallel;
+    e->cuda_tensor_parallel = gpu_tensor_parallel;
+    e->cpu_moe_offload = opt->cpu_moe_offload;
+    e->cpu_moe_offload_explicit = opt->cpu_moe_offload;
     e->glm_tp_token_prefill = opt->tp.glm_token_prefill;
     e->ssd_streaming = opt->ssd_streaming;
     e->ssd_streaming_cold = opt->ssd_streaming_cold;
@@ -57424,7 +58380,7 @@ static int ds4_engine_open_internal(ds4_engine **out,
     e->distributed = opt->distributed;
     e->power_percent = opt->power_percent > 0 ? opt->power_percent : 100;
     e->prefill_chunk =
-        ds4_effective_prefill_chunk(opt->cuda_tensor_parallel,
+        ds4_effective_prefill_chunk(gpu_tensor_parallel,
                                     opt->prefill_chunk);
     e->ssd_streaming_cache_experts = opt->ssd_streaming_cache_experts;
     e->ssd_streaming_cache_bytes = opt->ssd_streaming_cache_bytes;
@@ -57442,15 +58398,41 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     e->dspark_confidence_threshold_set =
         opt->dspark_confidence_threshold_set;
-    if (opt->cuda_tensor_parallel &&
+    if (gpu_tensor_parallel &&
         (opt->backend != DS4_BACKEND_CUDA || !gpu_cfg ||
          gpu_cfg->n_gpus < 2 || (gpu_cfg->n_gpus & 1) != 0)) {
         fprintf(stderr,
-                "ds4: --cuda-tensor-parallel requires an even multi-GPU CUDA placement\n");
+                "ds4: --gpu-tensor-parallel requires an even multi-GPU "
+                "%s placement\n",
+                ds4_backend_name(opt->backend));
         free(e);
         *out = NULL;
         return 1;
     }
+    if (e->cpu_moe_offload && !gpu_tensor_parallel) {
+        fprintf(stderr,
+                "ds4: --cpu-moe-offload requires --gpu-tensor-parallel\n");
+        free(e);
+        *out = NULL;
+        return 1;
+    }
+    if (e->cpu_moe_offload && e->ssd_streaming) {
+        fprintf(stderr,
+                "ds4: --cpu-moe-offload keeps experts in RAM and cannot be "
+                "combined with --ssd-streaming\n");
+        free(e);
+        *out = NULL;
+        return 1;
+    }
+#ifndef DS4_ROCM_BUILD
+    if (e->cpu_moe_offload) {
+        fprintf(stderr,
+                "ds4: --cpu-moe-offload currently requires a ROCm build\n");
+        free(e);
+        *out = NULL;
+        return 1;
+    }
+#endif
     if (opt->dspark && (!opt->mtp_path || !opt->mtp_path[0])) {
         fprintf(stderr, "ds4: --dspark requires --mtp FILE\n");
         free(e);
@@ -57522,10 +58504,27 @@ static int ds4_engine_open_internal(ds4_engine **out,
         e->distributed.layers.set) {
         e->distributed.layers.end = load_layer_end;
     }
+#ifdef DS4_ROCM_BUILD
+    if (auto_gpu_tensor_parallel &&
+        DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4 &&
+        !e->cpu_moe_offload) {
+        /* ROCm automatic pairing is a DeepSeek optimization, not a request
+         * to replace the ordinary GLM multi-GPU layer placement mode. */
+        e->cuda_tensor_parallel = false;
+        e->prefill_chunk = ds4_effective_prefill_chunk(false,
+                                                       opt->prefill_chunk);
+    } else if (auto_gpu_tensor_parallel &&
+               DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4) {
+        fprintf(stderr,
+                "ds4: ROCm multi-GPU DeepSeek placement selected paired "
+                "GPU tensor/expert parallelism automatically\n");
+    }
+#endif
     if (e->cuda_tensor_parallel &&
         DS4_MODEL_FAMILY != DS4_MODEL_FAMILY_DEEPSEEK4) {
         fprintf(stderr,
-                "ds4: --cuda-tensor-parallel is currently supported only for DeepSeek models\n");
+                "ds4: --gpu-tensor-parallel is currently supported only "
+                "for DeepSeek models\n");
         ds4_engine_close(e);
         *out = NULL;
         return 1;
@@ -57700,7 +58699,15 @@ static int ds4_engine_open_internal(ds4_engine **out,
     } else if (!opt->inspect_only) {
         vocab_load(&e->vocab, &e->model);
     }
-    if (e->ssd_streaming && e->ssd_streaming_cache_bytes != 0) {
+    bool local_tp_ssd_source = false;
+#ifdef DS4_ROCM_BUILD
+    local_tp_ssd_source = e->backend == DS4_BACKEND_CUDA &&
+        e->cuda_tensor_parallel &&
+        DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_DEEPSEEK4 &&
+        gpu_cfg && gpu_cfg->n_gpus >= 2 && (gpu_cfg->n_gpus & 1) == 0;
+#endif
+    if (e->ssd_streaming && e->ssd_streaming_cache_bytes != 0 &&
+        !local_tp_ssd_source) {
         const uint64_t requested_cache_bytes = e->ssd_streaming_cache_bytes;
         const uint64_t safe_cache_bytes =
             ds4_streaming_manual_cache_safe_bytes(e->backend,
@@ -57745,9 +58752,11 @@ static int ds4_engine_open_internal(ds4_engine **out,
         *out = NULL;
         return 1;
     }
-    if (e->ssd_streaming && e->multi_tier) {
+    if (e->ssd_streaming && e->multi_tier &&
+        !engine_ssd_tp_moe_source_requested(e)) {
         fprintf(stderr,
-                "ds4: --ssd-streaming is not compatible with multi-GPU placement\n");
+                "ds4: --ssd-streaming multi-GPU placement is supported only "
+                "by ROCm DeepSeek routed-MoE tensor parallelism\n");
         ds4_engine_close(e);
         *out = NULL;
         return 1;
@@ -57796,8 +58805,8 @@ static int ds4_engine_open_internal(ds4_engine **out,
                     (double)engine_per_tier_graph_overhead_bytes(e) /
                         (1024.0 * 1024.0 * 1024.0));
             fprintf(stderr,
-                    "ds4: CPU-spill placement detected; CPU-tier execution wiring "
-                    "is the wave-3b mgpu-graph-session-cpu-spill follow-up.\n");
+                    "ds4: non-routed model/runtime placement spills to CPU; "
+                    "--cpu-moe-offload separates routed expert storage only.\n");
             fprintf(stderr,
                     "ds4: --gpu-vram placement does not fit at the requested "
                     "context (ctx hint = %d):\n"
@@ -57907,16 +58916,9 @@ static int ds4_engine_open_internal(ds4_engine **out,
     }
     if (graph_backend) {
         if (e->multi_tier) {
-            /* Wave-2 multi-tier branch.
-             *
-             * 1. Initialize all configured CUDA devices via ds4_gpu_init_multi
-             *    (the multi-GPU plumbing multi-device init that populates g_gpu[]).
-             * 2. Skip the legacy ds4_gpu_set_model_map_range / accelerator
-             *    cache calls — those are single-tier behavior.
-             * 3. Install per-device selective caches per the placement.
-             * 4. Refuse engine creation with the documented notice: this PR
-             *    ships scaffolding only; execution wiring lands in
-             *    multi-GPU execution. */
+            /* Initialize every configured device, skip the legacy single-tier
+             * model-map cache, then install selective weights and the chosen
+             * per-tier routed-expert source. */
             /* ds4_gpu_init_multi returns 1 on success and 0 on failure
              * (matches ds4_gpu_init). */
             if (ds4_gpu_init_multi(gpu_cfg) == 0) {
@@ -57928,6 +58930,19 @@ static int ds4_engine_open_internal(ds4_engine **out,
             e->metal_ready = true;
             ds4_gpu_set_quality(e->quality);
 #ifdef DS4_ROCM_BUILD
+            /* Multi-tier DeepSeek uses the per-tier dynamic expert source.
+             * Keep the legacy singleton SSD cache disabled even when the
+             * selected source reads its misses from SSD. */
+            if (!ds4_gpu_set_ssd_streaming(false)) {
+                fprintf(stderr,
+                        "ds4: failed to disable legacy ROCm SSD streaming "
+                        "state before multi-tier startup\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
+#endif
+#ifdef DS4_ROCM_BUILD
             /*
              * The ROCm Q8 decode selector must know that a multi-tier model
              * is GLM before any layer dispatch.  The single-tier path sets
@@ -57936,7 +58951,16 @@ static int ds4_engine_open_internal(ds4_engine **out,
             ds4_gpu_set_glm_model(
                     DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
 #endif
-            (void)ds4_gpu_set_model_fd(e->model.fd);
+            if (!engine_bind_model_file_for_map(
+                        e->model.fd, e->model.map,
+                        ds4_gpu_set_model_fd_for_map)) {
+                fprintf(stderr,
+                        "ds4: failed to bind the model file descriptor to "
+                        "its mapping for multi-tier startup\n");
+                ds4_engine_close(e);
+                *out = NULL;
+                return 1;
+            }
 
             if (engine_install_gpu_placement(e) != 0) {
                 ds4_engine_close(e);
@@ -57948,20 +58972,27 @@ static int ds4_engine_open_internal(ds4_engine **out,
                 *out = NULL;
                 return 1;
             }
-            /* GPU-only multi-tier execution is now wired up
-             * (B2-B6: per-tier graph allocation, dispatch loops, boundary
-             * copies). CPU-spill placements were rejected by
-             * engine_install_gpu_placement above with stderr naming the
-             * CPU-spill execution follow-up. Skip the single-tier ds4_gpu_init /
-             * set_model_map_range path below — those calls are explicitly
-             * single-tier behavior (per the pre-B7 comment block). */
+            /* GPU-only multi-tier execution is wired through per-tier graph
+             * allocation, dispatch loops, and boundary copies. Whole-entry CPU
+             * spill was rejected above; CPU MoE offload only changes routed
+             * expert weight residency. Skip the single-tier ds4_gpu_init /
+             * set_model_map_range path below. */
             *out = e;
             return 0;
         }
 
         /* Single-tier path (every existing caller). Body is byte-equivalent
          * to pre-multi-GPU CLI main. */
+#ifdef DS4_ROCM_BUILD
+        /* A one-device placement is intentionally classified as single-tier,
+         * but its physical device selection still has to reach HIP before
+         * the global stream/BLAS state is created. */
+        e->metal_ready = gpu_cfg
+            ? ds4_gpu_init_multi(gpu_cfg) != 0
+            : ds4_gpu_init() != 0;
+#else
         e->metal_ready = ds4_gpu_init() != 0;
+#endif
         if (!e->metal_ready) {
             fprintf(stderr, "ds4: %s backend unavailable; aborting startup\n",
                     ds4_backend_name(e->backend));
@@ -57971,7 +59002,13 @@ static int ds4_engine_open_internal(ds4_engine **out,
         }
         ds4_gpu_set_quality(e->quality);
         ds4_gpu_set_glm_model(DS4_MODEL_FAMILY == DS4_MODEL_FAMILY_GLM_DSA);
-        ds4_gpu_set_ssd_streaming(e->ssd_streaming);
+        if (!ds4_gpu_set_ssd_streaming(e->ssd_streaming)) {
+            fprintf(stderr,
+                    "ds4: failed to transition GPU SSD streaming state\n");
+            ds4_engine_close(e);
+            *out = NULL;
+            return 1;
+        }
         if (!ds4_engine_configure_streaming_auto_cache(e)) {
             ds4_engine_close(e);
             *out = NULL;
@@ -58792,6 +59829,19 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
 #else
     if (!ds4_backend_uses_graph(e->backend) || !e->metal_ready) return 1;
 
+    if (e->multi_tier) {
+        const int planned_ctx = e->placement_ctx_hint > 0
+            ? e->placement_ctx_hint : 4096;
+        if (ctx_size > planned_ctx) {
+            fprintf(stderr,
+                    "ds4: requested context %d exceeds the multi-GPU VRAM "
+                    "plan (%d); relaunch with --ctx %d so KV and expert "
+                    "cache budgets are recomputed before allocation\n",
+                    ctx_size, planned_ctx, ctx_size);
+            return 1;
+        }
+    }
+
     ds4_session *s = xcalloc(1, sizeof(*s));
     s->engine = e;
     s->ctx_size = ctx_size;
@@ -58907,6 +59957,10 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
         (e->support_kind == DS4_SUPPORT_DSPARK && e->dspark) ||
         e->tp.active; /* TP worker mirrors the leader's verify blocks */
     const int *placement = e->multi_tier ? e->placement : NULL;
+    const bool dynamic_moe_source =
+        engine_dynamic_moe_source_requested(e);
+    const bool ssd_moe_source =
+        engine_ssd_tp_moe_source_requested(e);
     const ds4_gpu_graph *shared_prefill_workspace =
         e->share_session_prefill_workspace &&
         e->shared_prefill_workspace_ready
@@ -58918,6 +59972,8 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
                                    need_spec_verifier,
                                    placement,
                                    e->cuda_tensor_parallel,
+                                   dynamic_moe_source,
+                                   ssd_moe_source,
                                    shared_prefill_workspace))
     {
         free(s);
@@ -58950,8 +60006,12 @@ int ds4_session_create(ds4_session **out, ds4_engine *e, int ctx_size) {
                 (double)workspace_bytes / 1073741824.0);
     }
     s->graph.quality = e->quality;
-    s->graph.ssd_streaming = e->ssd_streaming;
-    s->graph.ssd_streaming_cold = e->ssd_streaming_cold;
+    /* Local TP's SSD expert source is implemented by the per-tier dynamic
+     * MoE cache.  Do not enable the legacy singleton graph SSD cache, whose
+     * streams and pointers have single-device ownership. */
+    s->graph.ssd_streaming = e->ssd_streaming && !ssd_moe_source;
+    s->graph.ssd_streaming_cold =
+        e->ssd_streaming_cold && !ssd_moe_source;
     s->graph.streaming_preload_experts = e->ssd_streaming_preload_experts;
     if (e->tp.active) {
         s->graph.tp_world = 2;
@@ -63785,7 +64845,8 @@ static bool metal_graph_session_batch_moe_supported(
     }
 
     ds4_gpu_graph *first = &items[0].session->graph;
-    if (!first->placement || !first->cuda_tp_decode || !first->cuda_tp_ep ||
+    if (!first->placement || !first->cuda_tp_decode ||
+        (!first->cuda_tp_ep && !first->cpu_moe_offload) ||
         first->quality || (uint32_t)count > first->prefill_cap) {
         return false;
     }
@@ -63820,7 +64881,8 @@ static bool metal_graph_session_batch_moe_supported(
         }
         for (int i = 1; i < count; i++) {
             ds4_gpu_graph *g = &items[i].session->graph;
-            if (!g->placement || !g->cuda_tp_decode || !g->cuda_tp_ep ||
+            if (!g->placement || !g->cuda_tp_decode ||
+                (!g->cuda_tp_ep && !g->cpu_moe_offload) ||
                 g->quality || (uint32_t)count > g->prefill_cap ||
                 g->placement[il + 1u] != home) {
                 return false;
@@ -63922,7 +64984,7 @@ static bool metal_graph_session_batch_attn_core_supported(
         ds4_decode_item *items,
         int count,
         const ds4_weights *weights) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
     (void)items;
     (void)count;
     (void)weights;
@@ -64011,7 +65073,7 @@ static bool metal_graph_session_batch_attn_post_supported(
         ds4_decode_item *items,
         int count,
         const ds4_weights *weights) {
-#if defined(__APPLE__)
+#if defined(__APPLE__) || defined(DS4_ROCM_BUILD)
     (void)items;
     (void)count;
     (void)weights;
@@ -64076,6 +65138,12 @@ static bool metal_graph_session_batch_qkv_supported(
         ds4_decode_item *items,
         int count,
         const ds4_weights *weights) {
+#ifdef DS4_ROCM_BUILD
+    (void)items;
+    (void)count;
+    (void)weights;
+    return false;
+#else
     if (!items || count < 3 || !weights ||
         count > (int)DS4_GPU_ATTENTION_DECODE_BATCH_MAX ||
         DS4_N_HEAD_KV != 1u || metal_graph_use_reference_qkv_norm() ||
@@ -64121,6 +65189,7 @@ static bool metal_graph_session_batch_qkv_supported(
         }
     }
     return true;
+#endif
 }
 
 static bool metal_graph_session_batch_kv_store_supported(
@@ -65082,9 +66151,11 @@ static bool metal_graph_encode_routed_session_batch(
     const int home_tier = g->active_tier;
     const int partner_tier = g->cuda_tp_decode
         ? metal_graph_cuda_tp_partner_tier(home_tier) : -1;
-    if (!g->cuda_tp_ep || partner_tier < 0 ||
+    if ((!g->cuda_tp_ep && !g->cpu_moe_offload) || partner_tier < 0 ||
         (uint64_t)row_base + (uint32_t)count > g->prefill_cap ||
-        !g_gpu_peer_ok[partner_tier][home_tier]) {
+        !g_gpu_peer_ok[partner_tier][home_tier] ||
+        (g->cpu_moe_offload &&
+         !metal_graph_ensure_batch_ffn_out_on(g, home_tier))) {
         return false;
     }
 
@@ -65187,6 +66258,13 @@ static bool metal_graph_encode_routed_session_batch(
     }
 
     if (ok) {
+        ok = metal_graph_dynamic_moe_prepare_selected(
+                g, model, layer, il, &local_selected,
+                (uint32_t)count, DS4_N_EXPERT_USED,
+                home_tier, partner_tier, 0);
+    }
+
+    if (ok) {
         ok = ds4_gpu_tensor_copy_xdev3_default_dst(
                 &peer_norm, &local_norm, norm_bytes,
                 &peer_selected, &local_selected, selected_bytes,
@@ -65247,6 +66325,31 @@ static bool metal_graph_encode_routed_session_batch(
                 DS4_SWIGLU_CLAMP_EXP,
                 &local_norm, il, (uint32_t)count,
                 &g->batch_routed_mid_is_f16) != 0;
+    }
+    if (ok && g->cpu_moe_offload) {
+        /* The compact MXFP4 route may reduce directly into each owner's
+         * partial `out` and intentionally leave the six-slot scratch
+         * untouched.  Reduce the two owner vectors; never combine slots in
+         * CPU-RAM mode. */
+        ds4_gpu_tensor peer_tmp;
+        ok = metal_graph_borrow_tensor_view(
+                     &peer_tmp, g->batch_ffn_out_by_tier[home_tier],
+                     output_offset, output_bytes) &&
+             (uint64_t)count * routed_out_dim <= UINT32_MAX &&
+             ds4_gpu_add_xdev_tensor(
+                     &local_out, &local_out, &peer_out, &peer_tmp,
+                     (uint32_t)((uint64_t)count * routed_out_dim)) != 0;
+        const uint64_t out_stride = routed_out_dim * sizeof(float);
+        for (int i = 0; ok && scatter_rows && i < count; i++) {
+            ds4_gpu_tensor out_row;
+            ok = metal_graph_borrow_tensor_view(
+                         &out_row, &local_out,
+                         (uint64_t)i * out_stride, out_stride) &&
+                 ds4_gpu_tensor_copy_xdev_default(
+                         metal_graph_routed_out(&items[i].session->graph),
+                         &out_row, out_stride) != 0;
+        }
+        return ok;
     }
     if (ok) {
         ok = ds4_gpu_tensor_wait_xdev_default(&peer_down, home_tier) != 0;
@@ -65317,7 +66420,7 @@ static bool metal_graph_encode_mixed_routed_rows(
     const int partner_tier = g->cuda_tp_decode
         ? metal_graph_cuda_tp_partner_tier(home_tier) : -1;
     if (total_rows < prefill_rows || total_rows > g->prefill_cap ||
-        !g->cuda_tp_ep || partner_tier < 0 ||
+        (!g->cuda_tp_ep && !g->cpu_moe_offload) || partner_tier < 0 ||
         !g_gpu_peer_ok[partner_tier][home_tier] ||
         !metal_graph_ensure_batch_ffn_out_on(g, home_tier)) {
         return false;
@@ -65387,8 +66490,16 @@ static bool metal_graph_encode_mixed_routed_rows(
 
     if (ok) {
         ok = ds4_gpu_tensor_copy_xdev_default(
-                &original_selected, &local_selected, selected_bytes) != 0 &&
-             ds4_gpu_tensor_copy_xdev3_default_dst(
+                &original_selected, &local_selected, selected_bytes) != 0;
+    }
+    if (ok) {
+        ok = metal_graph_dynamic_moe_prepare_selected(
+                g, model, layer, il, &local_selected,
+                total_rows, DS4_N_EXPERT_USED,
+                home_tier, partner_tier, 0);
+    }
+    if (ok) {
+        ok = ds4_gpu_tensor_copy_xdev3_default_dst(
                 &peer_norm, &local_norm, norm_bytes,
                 &peer_selected, &local_selected, selected_bytes,
                 &peer_weights, &local_weights, weights_bytes) != 0;
@@ -65448,6 +66559,36 @@ static bool metal_graph_encode_mixed_routed_rows(
                 DS4_SWIGLU_CLAMP_EXP,
                 &local_norm, il, total_rows,
                 &g->batch_routed_mid_is_f16) != 0;
+    }
+
+    if (ok && g->cpu_moe_offload) {
+        /* See the session-batch path above: CPU-offload owner launches are
+         * allowed to produce only their reduced partial outputs.  Combine
+         * those output rows directly rather than reading uninitialized slot
+         * buffers. */
+        ds4_gpu_tensor peer_tmp;
+        ok = metal_graph_borrow_tensor_view(
+                     &peer_tmp, g->batch_ffn_out_by_tier[home_tier],
+                     0, output_bytes) &&
+             (uint64_t)total_rows * routed_out_dim <= UINT32_MAX &&
+             ds4_gpu_add_xdev_tensor(
+                     &local_out, &local_out, &peer_out, &peer_tmp,
+                     (uint32_t)((uint64_t)total_rows * routed_out_dim)) != 0;
+        const uint64_t out_stride = routed_out_dim * sizeof(float);
+        const bool scatter_rows = metal_graph_tp_env_flag(
+                "DS4_CUDA_MIXED_ROUTED_SCATTER", false);
+        for (int i = 0; ok && scatter_rows && i < decode_count; i++) {
+            const uint32_t row = prefill_rows + (uint32_t)i;
+            ds4_gpu_tensor out_row;
+            ok = metal_graph_borrow_tensor_view(
+                         &out_row, &local_out,
+                         (uint64_t)row * out_stride, out_stride) &&
+                 ds4_gpu_tensor_copy_xdev_default(
+                         metal_graph_routed_out(
+                                 &decode_items[i].session->graph),
+                         &out_row, out_stride) != 0;
+        }
+        return ok;
     }
 
     if (ok) {
@@ -66047,7 +67188,8 @@ static bool metal_graph_mixed_prefill_decode_supported(
     }
     ds4_gpu_graph *g = &prefill_session->graph;
     ds4_gpu_graph *batch_graph = &decode_items[0].session->graph;
-    if (!g->placement || !batch_graph->placement || !g->cuda_tp_ep ||
+    if (!g->placement || !batch_graph->placement ||
+        (!g->cuda_tp_ep && !g->cpu_moe_offload) ||
         !g->cuda_tp_prefill_ffn ||
         (uint64_t)prefill_rows + (uint32_t)decode_count > g->prefill_cap ||
         prefill_rows > g->raw_cap ||
