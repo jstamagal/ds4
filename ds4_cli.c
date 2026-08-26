@@ -497,6 +497,43 @@ static void print_generated_token(void *ud, int token) {
     free(text);
 }
 
+/* Opt-in correctness trace for reproducing interactive chat turns.  The token
+ * file is text so it is easy to diff; logits stay exact float32 binary. */
+static void cli_trace_tokens(const ds4_tokens *prompt, int step, int token) {
+    const char *path = getenv("DS4_CLI_TOKEN_TRACE");
+    if (!path || !path[0]) return;
+    FILE *fp = fopen(path, prompt ? "w" : "a");
+    if (!fp) return;
+    if (prompt) {
+        fprintf(fp, "prompt count=%d ids=", prompt->len);
+        for (int i = 0; i < prompt->len; i++) {
+            fprintf(fp, "%s%d", i ? "," : "", prompt->v[i]);
+        }
+        fputc('\n', fp);
+    } else {
+        fprintf(fp, "generated step=%d id=%d\n", step, token);
+    }
+    fclose(fp);
+}
+
+static void cli_trace_logits(ds4_engine *engine, ds4_session *session, int step) {
+    const char *prefix = getenv("DS4_CLI_LOGIT_TRACE");
+    if (!prefix || !prefix[0] || !engine || !session || step < 0) return;
+    const int vocab = ds4_engine_vocab_size(engine);
+    float *logits = malloc((size_t)vocab * sizeof(logits[0]));
+    if (!logits) return;
+    if (ds4_session_copy_logits(session, logits, vocab) == vocab) {
+        char path[1024];
+        snprintf(path, sizeof(path), "%s.S%04d.f32", prefix, step);
+        FILE *fp = fopen(path, "wb");
+        if (fp) {
+            fwrite(logits, sizeof(logits[0]), (size_t)vocab, fp);
+            fclose(fp);
+        }
+    }
+    free(logits);
+}
+
 static void build_prompt(ds4_engine *engine, const cli_generation_options *gen, ds4_tokens *out) {
     if (gen->raw_prompt) {
         ds4_tokenize_text(engine, gen->prompt ? gen->prompt : "", out);
@@ -1429,6 +1466,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat, c
     const int rollback_len = chat->transcript.len;
     ds4_chat_append_message(engine, &chat->transcript, "user", user_text);
     ds4_chat_append_assistant_prefix(engine, &chat->transcript, think_mode);
+    cli_trace_tokens(&chat->transcript, -1, -1);
 
     const int old_pos = ds4_session_pos(chat->session);
     const int common = ds4_session_common_prefix(chat->session, &chat->transcript);
@@ -1487,6 +1525,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat, c
     int greedy_next = -1;
     const double t_decode0 = cli_now_sec();
     while (generated < max_tokens && !cli_interrupt_requested()) {
+        cli_trace_logits(engine, chat->session, generated);
         int token;
         if (greedy_argmax && have_greedy_next) {
             token = greedy_next;
@@ -1518,6 +1557,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat, c
                 return 1;
             }
         } else {
+            cli_trace_tokens(NULL, generated, token);
             size_t piece_len = 0;
             char *piece = ds4_token_text(engine, token, &piece_len);
             ds4_tokens_push(&chat->transcript, token);
@@ -1544,6 +1584,7 @@ static int run_chat_turn(ds4_engine *engine, cli_config *cfg, repl_chat *chat, c
                 stop = true;
                 break;
             }
+            cli_trace_tokens(NULL, generated, toks[j]);
             size_t piece_len = 0;
             char *piece = ds4_token_text(engine, toks[j], &piece_len);
             ds4_tokens_push(&chat->transcript, toks[j]);

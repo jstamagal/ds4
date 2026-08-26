@@ -34751,6 +34751,79 @@ static bool metal_graph_prefill_pipeline_stage_major(
     return ok;
 }
 
+/* Correctness tracing for the DeepSeek hyper-connection graph.  Keep this
+ * opt-in: each read is an intentional command-stream synchronization. */
+static bool metal_debug_layer_checksum_requested(uint32_t pos) {
+    const char *path = getenv("DS4_GLM_LAYER_CHECKSUMS");
+    if (!path || !path[0]) return false;
+    const char *target = getenv("DS4_GLM_LAYER_CHECKSUM_POS");
+    return !target || !target[0] || strtoul(target, NULL, 10) == pos;
+}
+
+static void metal_debug_append_layer_checksum(
+        const ds4_gpu_tensor *hidden,
+        uint32_t hidden_row,
+        const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
+        uint32_t router_row,
+        uint32_t il,
+        uint32_t pos,
+        const char *phase) {
+    const char *path = getenv("DS4_GLM_LAYER_CHECKSUMS");
+    if (!path || !path[0] || !hidden) return;
+    const uint64_t hidden_elems = (uint64_t)DS4_N_HC * DS4_N_EMBD;
+    float *h = malloc((size_t)hidden_elems * sizeof(h[0]));
+    if (!h) return;
+    int32_t ids[DS4_MAX_EXPERT_USED] = {0};
+    float ws[DS4_MAX_EXPERT_USED] = {0};
+    const bool hidden_ok = ds4_gpu_tensor_read(
+        (ds4_gpu_tensor *)hidden,
+        (uint64_t)hidden_row * hidden_elems * sizeof(h[0]),
+        h,
+        hidden_elems * sizeof(h[0])) != 0;
+    const bool ids_ok = selected && ds4_gpu_tensor_read(
+        (ds4_gpu_tensor *)selected,
+        (uint64_t)router_row * DS4_N_EXPERT_USED * sizeof(ids[0]), ids,
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(ids[0])) != 0;
+    const bool ws_ok = weights && ds4_gpu_tensor_read(
+        (ds4_gpu_tensor *)weights,
+        (uint64_t)router_row * DS4_N_EXPERT_USED * sizeof(ws[0]), ws,
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(ws[0])) != 0;
+    if (hidden_ok) {
+        double sum = 0.0, sumsq = 0.0;
+        float max_abs = 0.0f;
+        for (uint64_t i = 0; i < hidden_elems; i++) {
+            const float a = fabsf(h[i]);
+            sum += h[i];
+            sumsq += (double)h[i] * h[i];
+            if (a > max_abs) max_abs = a;
+        }
+        FILE *fp = fopen(path, "a");
+        if (fp) {
+            fprintf(fp,
+                    "phase=%s layer=%u pos=%u hidden=%016llx sum=%.17g sumsq=%.17g max=%.9g",
+                    phase ? phase : "unknown", il, pos,
+                    (unsigned long long)hash_bytes(h, hidden_elems * sizeof(h[0])),
+                    sum, sumsq, max_abs);
+            if (ids_ok) {
+                fprintf(fp, " selected=%016llx ids=",
+                        (unsigned long long)hash_bytes(
+                            ids, (uint64_t)DS4_N_EXPERT_USED * sizeof(ids[0])));
+                for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++)
+                    fprintf(fp, "%s%d", i ? "," : "", ids[i]);
+            }
+            if (ws_ok) {
+                fprintf(fp, " weights=%016llx",
+                        (unsigned long long)hash_bytes(
+                            ws, (uint64_t)DS4_N_EXPERT_USED * sizeof(ws[0])));
+            }
+            fputc('\n', fp);
+            fclose(fp);
+        }
+    }
+    free(h);
+}
+
 static bool metal_graph_prefill_layer_major(
         ds4_gpu_graph *g,
         const ds4_model       *model,
@@ -34800,9 +34873,11 @@ static bool metal_graph_prefill_layer_major(
      */
     const bool throttle = graph_power_throttle_enabled(g);
     const bool callback_split = display_progress != NULL && n_tokens >= 32;
+    const bool checksum_split =
+        metal_debug_layer_checksum_requested(start + n_tokens - 1u);
     const bool split_commands = g->ssd_streaming ||
                                 split_profile || throttle || callback_split ||
-                                n_tokens > 2048 || imatrix != NULL;
+                                checksum_split || n_tokens > 2048 || imatrix != NULL;
     const bool profile =
         glm_graph_env_present("DS4_ROCM_GRAPH_PREFILL_PROFILE",
                               "DS4_METAL_GRAPH_PREFILL_PROFILE") ||
@@ -35288,6 +35363,16 @@ static bool metal_graph_prefill_layer_major(
                         (t_encoded - t_chunk0) * 1000.0,
                         (t_done - t_encoded) * 1000.0);
             }
+        }
+        if (ok && metal_debug_layer_checksum_requested(start + n_tokens - 1u)) {
+            metal_debug_append_layer_checksum(metal_graph_batch_cur_hc(g),
+                                              n_tokens - 1u,
+                                              metal_graph_batch_router_selected(g),
+                                              metal_graph_batch_router_weights(g),
+                                              n_tokens - 1u,
+                                              il,
+                                              start + n_tokens - 1u,
+                                              "prefill");
         }
         if (ok &&
             g->ssd_streaming &&
@@ -36412,6 +36497,76 @@ static void glm_debug_dump_hidden_layer(const ds4_gpu_tensor *t,
         }
     }
     free(buf);
+}
+
+static bool glm_debug_layer_checksum_requested(uint32_t pos) {
+    const char *path = getenv("DS4_GLM_LAYER_CHECKSUMS");
+    if (!path || !path[0]) return false;
+    const char *target = getenv("DS4_GLM_LAYER_CHECKSUM_POS");
+    return !target || !target[0] || strtoul(target, NULL, 10) == pos;
+}
+
+static void glm_debug_append_layer_checksum(
+        const ds4_gpu_tensor *hidden,
+        uint32_t hidden_row,
+        const ds4_gpu_tensor *selected,
+        const ds4_gpu_tensor *weights,
+        uint32_t router_row,
+        uint32_t il,
+        uint32_t pos,
+        const char *phase) {
+    const char *path = getenv("DS4_GLM_LAYER_CHECKSUMS");
+    if (!path || !path[0] || !hidden) return;
+    float *h = malloc((size_t)DS4_N_EMBD * sizeof(h[0]));
+    if (!h) return;
+    int32_t ids[DS4_MAX_EXPERT_USED] = {0};
+    float ws[DS4_MAX_EXPERT_USED] = {0};
+    const bool hidden_ok = ds4_gpu_tensor_read(
+        (ds4_gpu_tensor *)hidden,
+        (uint64_t)hidden_row * DS4_N_EMBD * sizeof(h[0]),
+        h,
+        (uint64_t)DS4_N_EMBD * sizeof(h[0])) != 0;
+    const bool ids_ok = selected && ds4_gpu_tensor_read(
+        (ds4_gpu_tensor *)selected,
+        (uint64_t)router_row * DS4_N_EXPERT_USED * sizeof(ids[0]), ids,
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(ids[0])) != 0;
+    const bool ws_ok = weights && ds4_gpu_tensor_read(
+        (ds4_gpu_tensor *)weights,
+        (uint64_t)router_row * DS4_N_EXPERT_USED * sizeof(ws[0]), ws,
+        (uint64_t)DS4_N_EXPERT_USED * sizeof(ws[0])) != 0;
+    if (hidden_ok) {
+        double sum = 0.0, sumsq = 0.0;
+        float max_abs = 0.0f;
+        for (uint32_t i = 0; i < DS4_N_EMBD; i++) {
+            const float a = fabsf(h[i]);
+            sum += h[i];
+            sumsq += (double)h[i] * h[i];
+            if (a > max_abs) max_abs = a;
+        }
+        FILE *fp = fopen(path, "a");
+        if (fp) {
+            fprintf(fp,
+                    "phase=%s layer=%u pos=%u hidden=%016llx sum=%.17g sumsq=%.17g max=%.9g",
+                    phase ? phase : "unknown", il, pos,
+                    (unsigned long long)hash_bytes(h, (uint64_t)DS4_N_EMBD * sizeof(h[0])),
+                    sum, sumsq, max_abs);
+            if (ids_ok) {
+                fprintf(fp, " selected=%016llx ids=",
+                        (unsigned long long)hash_bytes(
+                            ids, (uint64_t)DS4_N_EXPERT_USED * sizeof(ids[0])));
+                for (uint32_t i = 0; i < DS4_N_EXPERT_USED; i++)
+                    fprintf(fp, "%s%d", i ? "," : "", ids[i]);
+            }
+            if (ws_ok) {
+                fprintf(fp, " weights=%016llx",
+                        (unsigned long long)hash_bytes(
+                            ws, (uint64_t)DS4_N_EXPERT_USED * sizeof(ws[0])));
+            }
+            fputc('\n', fp);
+            fclose(fp);
+        }
+    }
+    free(h);
 }
 
 /* Correctness isolation: dump the post-prefill logits vector once. */
@@ -45678,17 +45833,28 @@ static bool glm_graph_forward_tokens(
             cur = next;
             next = tmp;
         }
-        if (ok && glm_debug_hidden_dump_layer_match(il)) {
+        const uint32_t trace_pos = pos0 + n_tokens - 1u;
+        const bool trace_checksum = glm_debug_layer_checksum_requested(trace_pos);
+        if (ok && (glm_debug_hidden_dump_layer_match(il) || trace_checksum)) {
             ok = ds4_gpu_end_commands() != 0;
             if (ok) {
-                for (uint32_t r = 0; r < n_tokens; r++)
-                    glm_debug_dump_hidden_layer(cur, r, il, pos0 + r);
-                glm_debug_dump_raw_layer(g->batch_router_selected, "sel",
-                                         (uint64_t)n_tokens * DS4_N_EXPERT_USED * sizeof(int32_t),
-                                         il, -1);
-                glm_debug_dump_raw_layer(g->batch_router_weights, "selw",
-                                         (uint64_t)n_tokens * DS4_N_EXPERT_USED * sizeof(float),
-                                         il, -1);
+                if (glm_debug_hidden_dump_layer_match(il)) {
+                    for (uint32_t r = 0; r < n_tokens; r++)
+                        glm_debug_dump_hidden_layer(cur, r, il, pos0 + r);
+                    glm_debug_dump_raw_layer(g->batch_router_selected, "sel",
+                                             (uint64_t)n_tokens * DS4_N_EXPERT_USED * sizeof(int32_t),
+                                             il, -1);
+                    glm_debug_dump_raw_layer(g->batch_router_weights, "selw",
+                                             (uint64_t)n_tokens * DS4_N_EXPERT_USED * sizeof(float),
+                                             il, -1);
+                }
+                if (trace_checksum) {
+                    glm_debug_append_layer_checksum(cur, n_tokens - 1u,
+                                                    g->batch_router_selected,
+                                                    g->batch_router_weights,
+                                                    n_tokens - 1u,
+                                                    il, trace_pos, "prefill");
+                }
                 ok = ds4_gpu_begin_commands() != 0;
             }
         }
@@ -47033,17 +47199,28 @@ static bool glm_graph_forward_indexed_tokens(
             cur = next;
             next = tmp;
         }
-        if (ok && glm_debug_hidden_dump_layer_match(il)) {
+        const uint32_t trace_pos = pos0 + n_tokens - 1u;
+        const bool trace_checksum = glm_debug_layer_checksum_requested(trace_pos);
+        if (ok && (glm_debug_hidden_dump_layer_match(il) || trace_checksum)) {
             ok = ds4_gpu_end_commands() != 0;
             if (ok) {
-                for (uint32_t r = 0; r < n_tokens; r++)
-                    glm_debug_dump_hidden_layer(cur, r, il, pos0 + r);
-                glm_debug_dump_raw_layer(g->batch_router_selected, "sel",
-                                         (uint64_t)n_tokens * DS4_N_EXPERT_USED * sizeof(int32_t),
-                                         il, -1);
-                glm_debug_dump_raw_layer(g->batch_router_weights, "selw",
-                                         (uint64_t)n_tokens * DS4_N_EXPERT_USED * sizeof(float),
-                                         il, -1);
+                if (glm_debug_hidden_dump_layer_match(il)) {
+                    for (uint32_t r = 0; r < n_tokens; r++)
+                        glm_debug_dump_hidden_layer(cur, r, il, pos0 + r);
+                    glm_debug_dump_raw_layer(g->batch_router_selected, "sel",
+                                             (uint64_t)n_tokens * DS4_N_EXPERT_USED * sizeof(int32_t),
+                                             il, -1);
+                    glm_debug_dump_raw_layer(g->batch_router_weights, "selw",
+                                             (uint64_t)n_tokens * DS4_N_EXPERT_USED * sizeof(float),
+                                             il, -1);
+                }
+                if (trace_checksum) {
+                    glm_debug_append_layer_checksum(cur, n_tokens - 1u,
+                                                    g->batch_router_selected,
+                                                    g->batch_router_weights,
+                                                    n_tokens - 1u,
+                                                    il, trace_pos, "prefill");
+                }
                 ok = ds4_gpu_begin_commands() != 0;
             }
         }
@@ -48173,16 +48350,25 @@ static bool glm_graph_forward_token(
             g->cur = g->next;
             g->next = tmp;
         }
-        if (ok && glm_debug_hidden_dump_layer_match(il)) {
+        const bool trace_checksum = glm_debug_layer_checksum_requested(pos);
+        if (ok && (glm_debug_hidden_dump_layer_match(il) || trace_checksum)) {
             ok = ds4_gpu_end_commands() != 0;
             if (ok) {
-                glm_debug_dump_hidden_layer(g->cur, 0, il, pos);
-                glm_debug_dump_raw_layer(g->router_selected, "sel",
-                                         (uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t),
-                                         il, (int)pos);
-                glm_debug_dump_raw_layer(g->router_weights, "selw",
-                                         (uint64_t)DS4_N_EXPERT_USED * sizeof(float),
-                                         il, (int)pos);
+                if (glm_debug_hidden_dump_layer_match(il)) {
+                    glm_debug_dump_hidden_layer(g->cur, 0, il, pos);
+                    glm_debug_dump_raw_layer(g->router_selected, "sel",
+                                             (uint64_t)DS4_N_EXPERT_USED * sizeof(int32_t),
+                                             il, (int)pos);
+                    glm_debug_dump_raw_layer(g->router_weights, "selw",
+                                             (uint64_t)DS4_N_EXPERT_USED * sizeof(float),
+                                             il, (int)pos);
+                }
+                if (trace_checksum) {
+                    glm_debug_append_layer_checksum(g->cur, 0,
+                                                    g->router_selected,
+                                                    g->router_weights,
+                                                    0, il, pos, "decode");
+                }
                 ok = ds4_gpu_begin_commands() != 0;
             }
         }
@@ -61080,7 +61266,9 @@ int ds4_session_eval_layer_slice(ds4_session *s,
         const uint32_t raw_row = pos0 % g->raw_cap;
         const uint32_t n_raw = metal_graph_raw_span_for_batch(g, pos0, 1);
         const uint32_t split_after_layers = metal_graph_token_split_after_layers();
+        const bool trace_decode_layers = metal_debug_layer_checksum_requested(pos0);
         uint32_t encoded_layers = 0;
+        const bool split_decode_commands = trace_decode_layers;
         if (g->ssd_streaming) {
             if (ok) ok = ds4_gpu_end_commands() != 0;
             for (uint32_t il = layer_start; ok && il <= layer_end; il++) {
@@ -61103,12 +61291,62 @@ int ds4_session_eval_layer_slice(ds4_session *s,
                     g->after_ffn_hc_by_tier[g->active_tier] = tmp;
                 }
                 if (ok) ok = ds4_gpu_end_commands() != 0;
+                if (ok && trace_decode_layers) {
+                    metal_debug_append_layer_checksum(metal_graph_cur_hc(g),
+                                                      0,
+                                                      metal_graph_router_selected(g),
+                                                      metal_graph_router_weights(g),
+                                                      0,
+                                                      il,
+                                                      pos0,
+                                                      "slice-decode");
+                }
             }
             if (ok && output_logits) {
                 g->streaming_static_decode_map_current = false;
                 ok = metal_graph_stream_map_output(&e->model, &e->weights);
                 if (ok) ok = ds4_gpu_begin_commands() != 0;
                 if (ok) ok = metal_graph_encode_output_head(g, &e->model, &e->weights, e->weights.output->dim[1]);
+                if (ok) ok = ds4_gpu_end_commands() != 0;
+            }
+        } else if (split_decode_commands) {
+            if (ok) ok = ds4_gpu_end_commands() != 0;
+            for (uint32_t il = layer_start; ok && il <= layer_end; il++) {
+                ok = ds4_gpu_begin_commands() != 0;
+                if (ok) {
+                    ok = metal_graph_encode_decode_layer(g,
+                                                         &e->model,
+                                                         &e->weights.layer[il],
+                                                         il,
+                                                         pos0,
+                                                         g->layer_raw_cache[il],
+                                                         g->raw_cap,
+                                                         raw_row,
+                                                         n_raw,
+                                                         tokens[0]);
+                    ds4_gpu_tensor *tmp = metal_graph_cur_hc(g);
+                    g->cur_hc_by_tier[g->active_tier] = metal_graph_after_ffn_hc(g);
+                    g->after_ffn_hc_by_tier[g->active_tier] = tmp;
+                }
+                if (ok) ok = ds4_gpu_end_commands() != 0;
+                if (ok && trace_decode_layers) {
+                    metal_debug_append_layer_checksum(metal_graph_cur_hc(g),
+                                                      0,
+                                                      metal_graph_router_selected(g),
+                                                      metal_graph_router_weights(g),
+                                                      0,
+                                                      il,
+                                                      pos0,
+                                                      "slice-decode");
+                }
+            }
+            if (ok && output_logits) {
+                ok = ds4_gpu_begin_commands() != 0;
+                if (ok) {
+                    ok = metal_graph_encode_output_head(
+                        g, &e->model, &e->weights,
+                        e->weights.output->dim[1]);
+                }
                 if (ok) ok = ds4_gpu_end_commands() != 0;
             }
         } else {
@@ -61133,6 +61371,19 @@ int ds4_session_eval_layer_slice(ds4_session *s,
                     il < layer_end)
                 {
                     ok = ds4_gpu_flush_commands() != 0;
+                }
+                if (ok && trace_decode_layers) {
+                    ok = ds4_gpu_flush_commands() != 0;
+                    if (ok) {
+                        metal_debug_append_layer_checksum(metal_graph_cur_hc(g),
+                                                          0,
+                                                          metal_graph_router_selected(g),
+                                                          metal_graph_router_weights(g),
+                                                          0,
+                                                          il,
+                                                          pos0,
+                                                          "slice-decode");
+                    }
                 }
             }
             if (ok && output_logits) {
@@ -61193,6 +61444,9 @@ int ds4_session_eval_layer_slice(ds4_session *s,
         layer_start == 0 &&
         (metal_graph_stream_prefill_batch_selected_addr_enabled(g, &e->weights, n_tokens) ||
          metal_graph_cuda_stream_prefill_batch_selected_addr_enabled(g, &e->weights, n_tokens));
+    const uint32_t trace_pos = pos0 + n_tokens - 1u;
+    const bool trace_layers = metal_debug_layer_checksum_requested(trace_pos);
+    const bool split_layer_commands = trace_layers;
     if (g->ssd_streaming) {
         for (uint32_t il = layer_start; ok && il <= layer_end; il++) {
             g->streaming_static_decode_map_current = false;
@@ -61214,6 +61468,39 @@ int ds4_session_eval_layer_slice(ds4_session *s,
                                                     n_tokens);
             }
             if (ok) ok = ds4_gpu_end_commands() != 0;
+            if (ok && trace_layers) {
+                metal_debug_append_layer_checksum(metal_graph_batch_cur_hc(g),
+                                                  n_tokens - 1u,
+                                                  metal_graph_batch_router_selected(g),
+                                                  metal_graph_batch_router_weights(g),
+                                                  n_tokens - 1u,
+                                                  il,
+                                                  trace_pos,
+                                                  "slice-prefill");
+            }
+        }
+    } else if (split_layer_commands) {
+        for (uint32_t il = layer_start; ok && il <= layer_end; il++) {
+            ok = ds4_gpu_begin_commands() != 0;
+            if (ok) {
+                ok = metal_graph_encode_layer_batch(g,
+                                                    &e->model,
+                                                    &e->weights.layer[il],
+                                                    il,
+                                                    pos0,
+                                                    n_tokens);
+            }
+            if (ok) ok = ds4_gpu_end_commands() != 0;
+            if (ok && trace_layers) {
+                metal_debug_append_layer_checksum(metal_graph_batch_cur_hc(g),
+                                                  n_tokens - 1u,
+                                                  metal_graph_batch_router_selected(g),
+                                                  metal_graph_batch_router_weights(g),
+                                                  n_tokens - 1u,
+                                                  il,
+                                                  trace_pos,
+                                                  "slice-prefill");
+            }
         }
     } else {
         if (ok) ok = ds4_gpu_begin_commands() != 0;
@@ -61236,13 +61523,19 @@ int ds4_session_eval_layer_slice(ds4_session *s,
         }
         if (ok) {
             g->cur_hc_by_tier[src_tier] = last_hc;
-            if (g->ssd_streaming) ok = ds4_gpu_begin_commands() != 0;
+            if (g->ssd_streaming || split_layer_commands) {
+                ok = ds4_gpu_begin_commands() != 0;
+            }
             if (ok) ok = metal_graph_encode_output_head(g, &e->model, &e->weights, e->weights.output->dim[1]);
-            if (ok && g->ssd_streaming) ok = ds4_gpu_end_commands() != 0;
+            if (ok && (g->ssd_streaming || split_layer_commands)) {
+                ok = ds4_gpu_end_commands() != 0;
+            }
             g->cur_hc_by_tier[src_tier] = saved_cur;
         }
     }
-    if (ok && !g->ssd_streaming) ok = ds4_gpu_end_commands() != 0;
+    if (ok && !g->ssd_streaming && !split_layer_commands) {
+        ok = ds4_gpu_end_commands() != 0;
+    }
     if (saved_cur) g->cur_hc_by_tier[src_tier] = saved_cur;
     if (last_hc) ds4_gpu_tensor_free(last_hc);
 
