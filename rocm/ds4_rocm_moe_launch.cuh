@@ -685,6 +685,9 @@ static int routed_moe_launch(
         n_tokens > 1u &&
         (iq2_gate_path || q2k_path) &&
         n_expert <= DS4_ROCM_N_EXPERT_USED &&
+#if DS4_ROCM_GFX1030
+        getenv("DS4_ROCM_ENABLE_STREAMING_SPLIT_SELECTED") != NULL &&
+#endif
         cuda_stream_batch_selected_apply_split(model_map,
                                                layer_index,
                                                n_total_expert,
@@ -735,6 +738,12 @@ static int routed_moe_launch(
         !stream_full_layer &&
         n_tokens == 1u &&
         getenv("DS4_ROCM_DISABLE_STREAMING_SPLIT_SELECTED") == NULL &&
+#if DS4_ROCM_GFX1030
+        /* The pointer-slot path is not bit-stable on gfx1030.  Retain it as
+         * an explicit diagnostic/benchmark A/B; the default contiguous
+         * repack path is both deterministic and no slower on V620. */
+        getenv("DS4_ROCM_ENABLE_STREAMING_SPLIT_SELECTED") != NULL &&
+#endif
         cuda_stream_selected_apply_split(model_map,
                                          layer_index,
                                          n_total_expert,

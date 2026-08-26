@@ -7912,9 +7912,15 @@ static int cuda_stream_selected_apply(
         const char **gate_w,
         const char **up_w,
         const char **down_w) {
+    const int force_contiguous_selected =
+        getenv("DS4_ROCM_DISABLE_STREAMING_SPLIT_SELECTED") != NULL
+#if DS4_ROCM_GFX1030
+        || getenv("DS4_ROCM_ENABLE_STREAMING_SPLIT_SELECTED") == NULL
+#endif
+        ;
     if (g_ssd_streaming_mode &&
         !g_stream_selected_cache.loaded &&
-        getenv("DS4_ROCM_DISABLE_STREAMING_SPLIT_SELECTED") != NULL &&
+        force_contiguous_selected &&
         cuda_stream_selected_pending_matches(model_map,
                                              layer,
                                              n_total_expert,
