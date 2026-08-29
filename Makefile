@@ -53,6 +53,7 @@ CORE_OBJS = ds4.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_cuda.o ds4_layer_pack
 CPU_CORE_OBJS = ds4_cpu.o ds4_distributed.o ds4_tp.o ds4_ssd.o ds4_layer_pack.o
 CUDA_LDLIBS ?= -lm -Xcompiler -pthread -L$(CUDA_HOME)/targets/sbsa-linux/lib -L$(CUDA_HOME)/lib64 -lcudart -lcublas
 HIPCC ?= $(shell command -v hipcc 2>/dev/null || echo /opt/rocm/bin/hipcc)
+ROCM_PATH ?= $(shell command -v hipconfig >/dev/null 2>&1 && hipconfig --path || echo /opt/rocm)
 ROCM_ARCH ?= gfx1030
 ROCM_RDNA2_ARCHS := gfx1030 gfx1031 gfx1032 gfx1033 gfx1034 gfx1035 gfx1036
 # This backend uses the gfx11 WMMA fragment ABI. gfx12 has a distinct WMMA
@@ -69,8 +70,9 @@ ROCM_ARCH_TUNE_FLAGS := $(if $(filter $(ROCM_ARCH_BASE),$(ROCM_RDNA2_ARCHS)),-mn
 ROCM_TARGET_FLAGS := $(ROCM_ARCH_DEFINES) $(ROCM_ARCH_TUNE_FLAGS) --offload-arch=$(ROCM_ARCH)
 ROCM_HOST_CFLAGS ?= -fPIC
 ROCM_CFLAGS ?= -O3 -ffast-math -g -fno-finite-math-only -pthread -D__HIP_PLATFORM_AMD__ -Wno-unused-command-line-argument
-ROCM_COMPILE_FLAGS := $(ROCM_CFLAGS) $(ROCM_TARGET_FLAGS)
-ROCM_LDLIBS ?= -lm -pthread -lhipblas $(if $(filter 1,$(ROCM_HAVE_HIPBLASLT)),-lhipblaslt,)
+ROCM_INCLUDE_FLAGS ?= -I$(ROCM_PATH)/include
+ROCM_COMPILE_FLAGS := $(ROCM_CFLAGS) $(ROCM_INCLUDE_FLAGS) $(ROCM_TARGET_FLAGS)
+ROCM_LDLIBS ?= -L$(ROCM_PATH)/lib -lm -pthread -lhipblas $(if $(filter 1,$(ROCM_HAVE_HIPBLASLT)),-lhipblaslt,)
 ROCM_CONFIG_STAMP ?= .rocm-config
 ROCM_BUILD_LOCK ?= .rocm-build.lock
 ROCM_CONFIG_INVALIDATE ?= \
